@@ -8,19 +8,22 @@ pub enum Push {
     Same,
     /// 向下滚动并追加了新内容
     Moved,
+    /// 向上滚动后仍与最后一帧重叠，保留原有拼接进度
+    Earlier,
     /// 找不到重叠（滚动太快或画面变化太大），本帧被丢弃
     Lost,
 }
 
 /// 每帧切成的竖条数
-const STRIPS: usize = 16;
+const STRIPS: usize = 32;
+const MIN_OVERLAP: usize = 8;
 
 struct Frame {
     img: RgbaImage,
     strips: usize,
     /// 第 y 行第 s 条的哈希：cells[y * strips + s]
     cells: Vec<u64>,
-    /// 该格是否有内容（纯色格和任何格都"匹配"，不参与评分）
+    /// 该格是否有可用于对齐的横向纹理或纵向边缘
     info: Vec<bool>,
 }
 
@@ -47,9 +50,10 @@ impl Frame {
                 }
                 cells.push(hsh);
                 let (r0, g0, b0) = (seg[0] as i32, seg[1] as i32, seg[2] as i32);
-                info.push(seg.chunks_exact(4).any(|p| {
+                let has_texture = seg.chunks_exact(4).any(|p| {
                     (p[0] as i32 - r0).abs() + (p[1] as i32 - g0).abs() + (p[2] as i32 - b0).abs() > 6
-                }));
+                });
+                info.push(has_texture || (y > 0 && hsh != cells[(y - 1) * strips + s]));
             }
         }
         Self {
@@ -66,7 +70,7 @@ impl Frame {
 }
 
 pub struct Stitcher {
-    first: Option<Frame>,
+    first: Option<RgbaImage>,
     prev: Option<Frame>,
     /// 固定顶栏、底栏行数，首次检测到滚动时确定
     bands: Option<(usize, usize)>,
@@ -89,15 +93,18 @@ impl Stitcher {
     pub fn height(&self) -> usize {
         match (&self.first, self.bands) {
             (Some(_), Some((t, b))) => t + self.body_rows + b,
-            (Some(f), None) => f.rows(),
+            (Some(f), None) => f.height() as usize,
             _ => 0,
         }
     }
 
     pub fn push(&mut self, img: RgbaImage) -> Push {
+        if img.width() == 0 || img.height() == 0 {
+            return Push::Lost;
+        }
         let cur = Frame::new(img);
         let Some(prev) = &self.prev else {
-            self.first = Some(Frame::new(cur.img.clone()));
+            self.first = Some(cur.img.clone());
             self.prev = Some(cur);
             return Push::Same;
         };
@@ -108,77 +115,59 @@ impl Stitcher {
         let w = cur.img.width() as usize;
         let st = cur.strips;
 
-        // 两帧同一位置几乎完全相同的竖条视为固定区域，不参与对齐
+        // 只排除完全静止的竖条。大片留白中的文字也可能只影响少量行。
         let moving: Vec<usize> = (0..st)
-            .filter(|&s| {
-                let same = (0..h).filter(|&y| prev.cells[y * st + s] == cur.cells[y * st + s]).count();
-                (same as f64) < h as f64 * 0.97
-            })
+            .filter(|&s| (0..h).any(|y| prev.cells[y * st + s] != cur.cells[y * st + s]))
             .collect();
-        if moving.is_empty() {
-            return Push::Same;
-        }
-        let row_equal = |y: usize| moving.iter().all(|&s| prev.cells[y * st + s] == cur.cells[y * st + s]);
-
-        let (top, bottom) = match self.bands {
+        let rows_equal = |p: usize, c: usize| {
+            moving
+                .iter()
+                .all(|&s| prev.cells[p * st + s] == cur.cells[c * st + s])
+        };
+        let (mut top, mut bottom) = match self.bands {
             Some(b) => b,
             None => {
                 let max_band = h / 3;
-                let top = (0..h).take_while(|&y| row_equal(y)).count().min(max_band);
-                let bottom = (0..h).take_while(|&i| row_equal(h - 1 - i)).count().min(max_band);
+                let top = (0..max_band).take_while(|&y| rows_equal(y, y)).count();
+                let bottom = (h - max_band..h).rev().take_while(|&y| rows_equal(y, y)).count();
                 (top, bottom)
             }
         };
-        let n = h - bottom - top;
-        if n < 8 {
-            return Push::Lost;
-        }
-
-        // 找使「上一帧中间区域下半部分」与「当前帧上半部分」重合最多的 dy。
-        // 逐格比较：跨越固定区域边界的竖条只会贡献少量不匹配，不影响整体判断
-        let cell = |f: &Frame, row: usize, s: usize| (f.cells[(top + row) * st + s], f.info[(top + row) * st + s]);
-        let mut best: Option<(usize, f64)> = None;
-        let min_overlap = (n / 8).max(8);
-        for dy in 1..n.saturating_sub(min_overlap) {
-            let overlap = n - dy;
-            let budget = overlap * moving.len() / 4 + 4;
-            let (mut hit, mut miss) = (0usize, 0usize);
-            'rows: for i in 0..overlap {
-                for &s in &moving {
-                    let (pc, pinf) = cell(prev, dy + i, s);
-                    let (cc, cinf) = cell(&cur, i, s);
-                    if !(pinf || cinf) {
-                        continue;
-                    }
-                    if pc == cc {
-                        hit += 1;
-                    } else {
-                        miss += 1;
-                        if miss > budget {
-                            break 'rows;
-                        }
-                    }
+        let match_frames = |previous, current| {
+            find_offset(previous, current, &moving, top, h - bottom).or_else(|| {
+                // 初次推断的顶栏和底栏可能只是正文留白，必要时搜索整个选区。
+                if self.bands.is_none() && top + bottom > 0 {
+                    find_offset(previous, current, &moving, 0, h)
+                } else {
+                    None
                 }
+            })
+        };
+        let Some(dy) = match_frames(prev, &cur) else {
+            if match_frames(&cur, prev).is_some_and(|dy| dy > 0) {
+                return Push::Earlier;
             }
-            if hit < 6 {
-                continue;
-            }
-            let score = hit as f64 / (hit + miss) as f64;
-            if score >= 0.8 && best.map_or(true, |(_, s)| score > s + 1e-9) {
-                best = Some((dy, score));
-                if score > 0.995 {
-                    break;
-                }
-            }
-        }
-        let Some((dy, _)) = best else {
             return Push::Lost;
         };
+        if dy == 0 {
+            return Push::Same;
+        }
 
         if self.bands.is_none() {
+            // 随正文一起移动的留白也可能停留在同一位置，先按已找到的偏移验证。
+            top = (0..top.min(h - dy))
+                .rev()
+                .find(|&y| !rows_equal(y + dy, y))
+                .map_or(0, |y| y + 1);
+            bottom = ((h - bottom).max(dy)..h)
+                .find(|&y| !rows_equal(y, y - dy))
+                .map_or(0, |y| h - y);
+            if h - top - bottom < dy + MIN_OVERLAP {
+                return Push::Lost;
+            }
             self.bands = Some((top, bottom));
             // 用第一帧的中间区域初始化正文
-            let f = &self.first.as_ref().unwrap().img;
+            let f = self.first.as_ref().unwrap();
             self.body
                 .extend_from_slice(&f.as_raw()[top * w * 4..(h - bottom) * w * 4]);
             self.body_rows = h - bottom - top;
@@ -196,10 +185,10 @@ impl Stitcher {
     pub fn tail(&self, max_rows: usize) -> Option<RgbaImage> {
         let first = self.first.as_ref()?;
         let Some((_, bottom)) = self.bands else {
-            return Some(first.img.clone());
+            return Some(first.clone());
         };
         let last = &self.prev.as_ref()?.img;
-        let (w, h) = (first.img.width() as usize, first.img.height() as usize);
+        let (w, h) = (first.width() as usize, first.height() as usize);
         let body_take = max_rows.saturating_sub(bottom).min(self.body_rows);
         let mut out = Vec::with_capacity((body_take + bottom) * w * 4);
         out.extend_from_slice(&self.body[(self.body_rows - body_take) * w * 4..]);
@@ -210,18 +199,71 @@ impl Stitcher {
     pub fn result(&self) -> Option<RgbaImage> {
         let first = self.first.as_ref()?;
         let Some((top, bottom)) = self.bands else {
-            return Some(first.img.clone());
+            return Some(first.clone());
         };
         let last = &self.prev.as_ref()?.img;
-        let (w, h) = (first.img.width() as usize, first.img.height() as usize);
+        let (w, h) = (first.width() as usize, first.height() as usize);
         let mut out = Vec::with_capacity(self.height() * w * 4);
-        out.extend_from_slice(&first.img.as_raw()[..top * w * 4]);
+        out.extend_from_slice(&first.as_raw()[..top * w * 4]);
         out.extend_from_slice(&self.body);
         out.extend_from_slice(&last.as_raw()[(h - bottom) * w * 4..]);
         RgbaImage::from_raw(w as u32, self.height() as u32, out)
     }
 }
 
+fn find_offset(prev: &Frame, cur: &Frame, moving: &[usize], top: usize, end: usize) -> Option<usize> {
+    let rows = end - top;
+    let preferred_overlap = (rows / 8).max(MIN_OVERLAP);
+    let max_offset = rows.checked_sub(MIN_OVERLAP)?;
+    let mut best = None;
+    let mut best_score = 0.0;
+
+    'offsets: for dy in 0..=max_offset {
+        let row_end = end - dy;
+        let overlap = row_end - top;
+        if overlap + 1 == preferred_overlap && best.is_some() {
+            break;
+        }
+        // 短重叠只在缺少常规候选时使用，并要求更密集且更一致的匹配。
+        let (min_hits, min_rows, hits_per_miss) = if overlap < preferred_overlap {
+            (24, MIN_OVERLAP, 19)
+        } else {
+            (6, 3, 2)
+        };
+        let miss_budget = overlap * moving.len() / (hits_per_miss + 1);
+        let (mut hits, mut misses, mut matched_rows) = (0, 0, 0);
+        for y in top..row_end {
+            let previous = (y + dy) * cur.strips;
+            let current = y * cur.strips;
+            let hits_before_row = hits;
+            for &s in moving {
+                let p = previous + s;
+                let c = current + s;
+                if !(prev.info[p] || cur.info[c]) {
+                    continue;
+                }
+                if prev.cells[p] == cur.cells[c] {
+                    hits += 1;
+                } else {
+                    misses += 1;
+                    if misses > miss_budget {
+                        continue 'offsets;
+                    }
+                }
+            }
+            matched_rows += usize::from(hits != hits_before_row);
+        }
+        if hits >= min_hits && matched_rows >= min_rows && hits >= hits_per_miss * misses {
+            // 匹配比例接近时，优先采用有更多像素证据的偏移。
+            let score = hits as f64 / (hits + misses + 6) as f64;
+            if score > best_score {
+                best = Some(dy);
+                best_score = score;
+            }
+        }
+    }
+    best
+}
 
 /// 测试用：类似文字的伪随机纹理
 #[cfg(test)]
@@ -277,6 +319,80 @@ mod tests {
         for y in header..(out.height() - footer) {
             assert_eq!(out.get_pixel(5, y), p.get_pixel(5, y));
         }
+    }
+
+    #[test]
+    fn stitches_sparse_content_on_a_tall_page() {
+        let page = RgbaImage::from_fn(240, 1200, |x, y| match y {
+            350..=357 | 1080..=1087 if x < 96 => texture(x, y, 1),
+            _ => image::Rgba([250, 250, 253, 255]),
+        });
+        let mut s = Stitcher::new();
+        assert!(matches!(s.push(view(&page, 0, 1000, 0, 0)), Push::Same));
+        assert!(matches!(s.push(view(&page, 100, 1000, 0, 0)), Push::Moved));
+        assert_eq!(s.result().unwrap(), view(&page, 0, 1100, 0, 0));
+    }
+
+    #[test]
+    fn stitches_when_large_blank_margins_narrow_the_initial_search() {
+        let page = RgbaImage::from_fn(240, 1030, |x, y| match y {
+            489..=494 | 870..=883 => texture(x, y, 1),
+            _ => image::Rgba([250, 250, 253, 255]),
+        });
+        let mut s = Stitcher::new();
+        s.push(view(&page, 0, 600, 0, 0));
+        assert!(matches!(s.push(view(&page, 430, 600, 0, 0)), Push::Moved));
+        assert_eq!(s.result().unwrap(), page);
+    }
+
+    #[test]
+    fn stitches_a_short_overlap_with_matching_detail() {
+        let page = page(575, 240);
+        let mut s = Stitcher::new();
+        s.push(view(&page, 0, 300, 0, 0));
+        assert!(matches!(s.push(view(&page, 275, 300, 0, 0)), Push::Moved));
+        assert_eq!(s.result().unwrap(), page);
+    }
+
+    #[test]
+    fn stitches_when_part_of_the_page_changes() {
+        let page = page(540, 400);
+        let frame = |off, seed| {
+            RgbaImage::from_fn(400, 400, |x, y| {
+                if x < 116 {
+                    texture(x, y, seed)
+                } else {
+                    *page.get_pixel(x, off + y)
+                }
+            })
+        };
+        let first = frame(0, 2);
+        let second = frame(140, 3);
+        let mut s = Stitcher::new();
+        s.push(first.clone());
+        assert!(matches!(s.push(second.clone()), Push::Moved));
+        let out = s.result().unwrap();
+        assert_eq!(out.height(), 540);
+        assert_eq!(
+            image::imageops::crop_imm(&out, 0, 0, 400, 400).to_image(),
+            first,
+        );
+        assert_eq!(
+            image::imageops::crop_imm(&out, 0, 400, 400, 140).to_image(),
+            image::imageops::crop_imm(&second, 0, 260, 400, 140).to_image(),
+        );
+    }
+
+    #[test]
+    fn keeps_last_aligned_frame_until_overlap_returns() {
+        let page = page(1200, 240);
+        let mut s = Stitcher::new();
+        s.push(view(&page, 200, 300, 0, 0));
+        assert!(matches!(s.push(view(&page, 600, 300, 0, 0)), Push::Lost));
+        assert!(matches!(s.push(view(&page, 140, 300, 0, 0)), Push::Earlier));
+        assert!(matches!(s.push(view(&page, 200, 300, 0, 0)), Push::Same));
+        assert!(matches!(s.push(view(&page, 320, 300, 0, 0)), Push::Moved));
+        assert_eq!(s.result().unwrap(), view(&page, 200, 420, 0, 0));
     }
 }
 

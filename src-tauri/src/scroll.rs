@@ -13,6 +13,10 @@ use crate::stitch::{Push, Stitcher};
 use crate::{capture, clipboard, win32, windows_mgr};
 
 const MAX_HEIGHT: usize = 30000;
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(50);
+const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(220);
+const AUTO_IDLE_TIMEOUT: Duration = Duration::from_millis(1320);
+const LOST_FRAMES: u32 = 3;
 const RUN: u8 = 0;
 const FINISH: u8 = 1;
 const CANCEL: u8 = 2;
@@ -133,10 +137,13 @@ fn run_loop(
     let mut stitcher = Stitcher::new();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut dirty = true;
-    let mut still = 0u32;
-    let mut lost = false;
-    let mut lost_streak = 0u32;
+    let mut lost_streak = 0;
+    let mut unchanged_since = Instant::now();
+    let mut next_wheel = unchanged_since;
+    let mut was_auto = false;
+    let mut recovering = false;
     let mut preview_seq = 0u64;
+    let mut preview_height = 0;
 
     loop {
         match stop.load(Ordering::Relaxed) {
@@ -144,31 +151,69 @@ fn run_loop(
             CANCEL => return None,
             _ => {}
         }
-        let is_auto = auto.load(Ordering::Relaxed);
-        if let Ok(frame) = mon.capture_region(rx, ry, rw, rh) {
-            match stitcher.push(frame) {
-                Push::Moved => {
-                    still = 0;
-                    lost = false;
-                    lost_streak = 0;
-                    dirty = true;
-                }
-                Push::Same => still += 1,
-                Push::Lost => {
-                    lost = true;
-                    lost_streak += 1;
-                    dirty = true;
-                }
+        let capture_started = Instant::now();
+        let sample = mon
+            .capture_region(rx, ry, rw, rh)
+            .ok()
+            .map(|frame| stitcher.push(frame));
+        let now = Instant::now();
+        let was_lost = lost_streak >= LOST_FRAMES;
+        match sample {
+            Some(Push::Moved | Push::Earlier) => {
+                lost_streak = 0;
+                unchanged_since = now;
             }
+            Some(Push::Same) => lost_streak = 0,
+            Some(Push::Lost) => {
+                lost_streak = (lost_streak + 1).min(LOST_FRAMES);
+                unchanged_since = now;
+            }
+            None => unchanged_since = now,
         }
-        if stitcher.height() >= MAX_HEIGHT {
+        let lost = lost_streak >= LOST_FRAMES;
+        let height = stitcher.height();
+        if height >= MAX_HEIGHT {
             break;
         }
-        if dirty && last_emit.elapsed() > Duration::from_millis(300) {
+        dirty |= lost != was_lost || height != preview_height;
+
+        let mut is_auto = auto.load(Ordering::Relaxed);
+        if is_auto != was_auto {
+            next_wheel = now;
+            unchanged_since = now;
+            recovering = false;
+            dirty = true;
+        }
+        if is_auto && now >= next_wheel {
+            if recovering {
+                auto.store(false, Ordering::Relaxed);
+                is_auto = false;
+                dirty = true;
+            } else if matches!(sample, Some(Push::Moved | Push::Earlier | Push::Same)) {
+                if now.duration_since(unchanged_since) >= AUTO_IDLE_TIMEOUT {
+                    break;
+                }
+                win32::wheel(-120);
+                next_wheel = Instant::now() + AUTO_SCROLL_INTERVAL;
+            } else if lost && matches!(sample, Some(Push::Lost)) {
+                // 先等滚动动画结束。持续失配时只回滚一格，避免反复来回滚动。
+                win32::wheel(120);
+                next_wheel = Instant::now() + AUTO_SCROLL_INTERVAL;
+                recovering = true;
+            }
+        }
+        was_auto = is_auto;
+
+        if dirty && last_emit.elapsed() >= Duration::from_millis(300) {
             dirty = false;
             last_emit = Instant::now();
-            // 只预览最近约 3 屏，避免长图很高时每次都复制整张图
-            let preview = stitcher.tail(rh as usize * 3).and_then(|img| {
+            // 只在高度变化时编码预览，并且只取最近约 3 屏。
+            let tail = if height != preview_height {
+                stitcher.tail(rh as usize * 3)
+            } else {
+                None
+            };
+            let preview = tail.and_then(|img| {
                 let tw = 200u32.min(img.width());
                 let th = ((img.height() as u64 * tw as u64) / img.width() as u64).max(1) as u32;
                 let thumb = image::imageops::thumbnail(&img, tw, th);
@@ -177,12 +222,13 @@ fn run_loop(
                 let key = format!("scroll/preview/{preview_seq}");
                 st.remove_blobs_with_prefix("scroll/preview/");
                 st.put_blob(&key, "image/png", png);
+                preview_height = height;
                 Some(key)
             });
             let _ = app.emit(
                 "scroll:progress",
                 Progress {
-                    height: stitcher.height(),
+                    height,
                     width: rw,
                     preview,
                     lost,
@@ -190,25 +236,7 @@ fn run_loop(
                 },
             );
         }
-        if is_auto {
-            // 连续多帧没有变化，说明已经到底
-            if still >= 6 {
-                break;
-            }
-            if lost {
-                // 没对上：往回滚一格重新对齐；多次仍失败则停止自动滚动，交给用户
-                if lost_streak >= 6 {
-                    auto.store(false, Ordering::Relaxed);
-                    continue;
-                }
-                win32::wheel(120);
-            } else {
-                win32::wheel(-120);
-            }
-            std::thread::sleep(Duration::from_millis(220));
-        } else {
-            std::thread::sleep(Duration::from_millis(80));
-        }
+        std::thread::sleep(CAPTURE_INTERVAL.saturating_sub(capture_started.elapsed()));
     }
     eprintln!("[scroll] finished, height = {}", stitcher.height());
     stitcher.result()
