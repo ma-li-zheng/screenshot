@@ -29,6 +29,7 @@ pub struct Settings {
     pub record_cursor: bool,
     pub record_system_audio: bool,
     pub record_mic: bool,
+    pub record_background: bool,
     /// tencent | baidu | azure | openai
     pub translate_provider: String,
     /// auto | zh | en
@@ -62,6 +63,7 @@ impl Default for Settings {
             record_cursor: true,
             record_system_audio: true,
             record_mic: false,
+            record_background: false,
             translate_provider: "tencent".into(),
             translate_target: "auto".into(),
             azure_region: String::new(),

@@ -22,8 +22,9 @@ use windows_capture::settings::{
     SecondaryWindowSettings, Settings,
 };
 
+use crate::capture;
 use crate::state::AppState;
-use crate::{capture, win32};
+use crate::win32::{self, Rect};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
@@ -388,6 +389,7 @@ pub struct RecordHandle {
     path: PathBuf,
     has_sys: bool,
     has_mic: bool,
+    background: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -409,15 +411,13 @@ pub fn is_recording(app: &AppHandle) -> bool {
 
 /// 开始录制。rect 为屏幕物理坐标
 pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<()> {
-    if is_recording(app) {
+    if is_recording(app) || !capture::end(app) {
         return Ok(());
     }
-    capture::end(app);
     let s = app.state::<AppState>().settings.lock().unwrap().clone();
 
     let mon = xcap::Monitor::from_point(x + w as i32 / 2, y + h as i32 / 2)?;
     let (mx, my, mw, mh) = (mon.x()?, mon.y()?, mon.width()?, mon.height()?);
-    let scale = mon.scale_factor()? as f64;
     let rx = (x - mx).clamp(0, mw as i32 - 2) as u32;
     let ry = (y - my).clamp(0, mh as i32 - 2) as u32;
     // H.264 要求宽高为偶数
@@ -442,7 +442,38 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
         path: path.clone(),
     };
 
-    // 边框和控制条先创建好并排除出录制画面，再开始采集
+    let start_pipeline = || {
+        if !s.record_background {
+            let monitor = Rect {
+                x: mx,
+                y: my,
+                w: mw as i32,
+                h: mh as i32,
+            };
+            let selection = Rect {
+                x: mx + rx as i32,
+                y: my + ry as i32,
+                w: rw as i32,
+                h: rh as i32,
+            };
+            show_controls(app, monitor, selection, mon.scale_factor()? as f64)?;
+        }
+        Pipeline::start(&cfg)
+    };
+    let pipeline = start_pipeline().inspect_err(|_| close_controls(app))?;
+    *app.state::<AppState>().record.lock().unwrap() = Some(RecordHandle {
+        pipeline,
+        path,
+        has_sys: cfg.has_sys,
+        has_mic: cfg.has_mic,
+        background: s.record_background,
+    });
+    crate::tray::refresh(app);
+    Ok(())
+}
+
+/// 边框和控制条先创建好并排除出录制画面，再开始采集
+fn show_controls(app: &AppHandle, monitor: Rect, selection: Rect, scale: f64) -> anyhow::Result<()> {
     let b = (3.0 * scale).round() as i32;
     let frame = WebviewWindowBuilder::new(app, "record-frame", WebviewUrl::App("index.html#record-frame".into()))
         .title("RecordFrame")
@@ -455,23 +486,24 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
         .focused(false)
         .visible(false)
         .build()?;
-    frame.set_position(PhysicalPosition::new(mx + rx as i32 - b, my + ry as i32 - b))?;
-    frame.set_size(PhysicalSize::new(rw + 2 * b as u32, rh + 2 * b as u32))?;
+    frame.set_position(PhysicalPosition::new(selection.x - b, selection.y - b))?;
+    frame.set_size(PhysicalSize::new((selection.w + 2 * b) as u32, (selection.h + 2 * b) as u32))?;
     frame.set_ignore_cursor_events(true)?;
     win32::exclude_from_capture(frame.hwnd()?.0 as isize);
     frame.show()?;
 
     let (cw, ch) = ((420.0 * scale) as i32, (48.0 * scale) as i32);
     let gap = (8.0 * scale) as i32;
-    let cx = (mx + rx as i32 + rw as i32 / 2 - cw / 2).clamp(mx, mx + mw as i32 - cw);
-    let below = my + (ry + rh) as i32 + gap;
-    let above = my + ry as i32 - gap - ch;
-    let cy = if below + ch <= my + mh as i32 {
+    let cx = (selection.x + selection.w / 2 - cw / 2)
+        .clamp(monitor.x, monitor.x + (monitor.w - cw).max(0));
+    let below = selection.y + selection.h + gap;
+    let above = selection.y - gap - ch;
+    let cy = if below + ch <= monitor.y + monitor.h {
         below
-    } else if above >= my {
+    } else if above >= monitor.y {
         above
     } else {
-        my + (ry + rh) as i32 - ch - gap * 3
+        selection.y + selection.h - ch - gap * 3
     };
     let ctrl = WebviewWindowBuilder::new(app, "record-ctrl", WebviewUrl::App("index.html#record-ctrl".into()))
         .title("录屏")
@@ -487,15 +519,15 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
     win32::exclude_from_capture(ctrl.hwnd()?.0 as isize);
     ctrl.show()?;
 
-    let pipeline = Pipeline::start(&cfg)?;
-    *app.state::<AppState>().record.lock().unwrap() = Some(RecordHandle {
-        pipeline,
-        path,
-        has_sys: cfg.has_sys,
-        has_mic: cfg.has_mic,
-    });
-    crate::tray::refresh(app);
     Ok(())
+}
+
+fn close_controls(app: &AppHandle) {
+    for label in ["record-frame", "record-ctrl"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.destroy();
+        }
+    }
 }
 
 pub fn status(app: &AppHandle) -> RecordStatus {
@@ -546,51 +578,49 @@ pub fn set_mute(app: &AppHandle, source: &str, mute: bool) {
     }
 }
 
-/// 停止录制。cancel 为 true 时丢弃文件。返回保存的文件路径
-pub fn stop(app: &AppHandle, cancel: bool) -> anyhow::Result<Option<PathBuf>> {
+/// 停止录制，丢弃文件或完成保存
+fn stop(app: &AppHandle, cancel: bool) -> anyhow::Result<()> {
     let Some(h) = app.state::<AppState>().record.lock().unwrap().take() else {
-        return Ok(None);
+        return Ok(());
     };
-    for label in ["record-frame", "record-ctrl"] {
-        if let Some(w) = app.get_webview_window(label) {
-            let _ = w.destroy();
-        }
-    }
+    close_controls(app);
     crate::tray::refresh(app);
-    h.pipeline.finish()?;
+    let saved = h.pipeline.finish();
     if cancel {
         let _ = std::fs::remove_file(&h.path);
-        return Ok(None);
+        return saved;
     }
-    Ok(Some(h.path))
+    saved?;
+    if !h.background {
+        if let Err(e) = crate::windows_mgr::open_video_window(app, &h.path) {
+            eprintln!("[record] open result failed: {e:?}");
+        }
+    }
+    Ok(())
 }
 
-/// 用于托盘和快捷键：正在录制就停止并打开结果，否则开始选区录制
+/// 用于托盘和快捷键：正在录制就停止，否则开始选区录制
 pub fn toggle(app: &AppHandle, delay_ms: u64) {
     if is_recording(app) {
         let app = app.clone();
-        std::thread::spawn(move || finish_and_show(&app));
+        std::thread::spawn(move || finish(&app, false));
     } else {
         capture::start_with_mode(app, delay_ms, "record");
     }
 }
 
-pub fn finish_and_show(app: &AppHandle) {
-    match stop(app, false) {
-        Ok(Some(path)) => {
-            if let Err(e) = crate::windows_mgr::open_video_window(app, &path) {
-                eprintln!("[record] open result failed: {e:?}");
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-            app.dialog()
-                .message(format!("{e:#}"))
-                .title("录屏")
-                .kind(MessageDialogKind::Error)
-                .show(|_| {});
-        }
+pub fn finish(app: &AppHandle, cancel: bool) {
+    let result = stop(app, cancel);
+    if cancel {
+        return;
+    }
+    if let Err(e) = result {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        app.dialog()
+            .message(format!("{e:#}"))
+            .title("录屏")
+            .kind(MessageDialogKind::Error)
+            .show(|_| {});
     }
     let _ = app.emit("record:stopped", ());
 }

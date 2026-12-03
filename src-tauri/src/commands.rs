@@ -305,7 +305,6 @@ pub async fn test_translate(app: AppHandle, provider: String) -> CmdResult<Strin
 pub fn record_start(app: AppHandle, x: i32, y: i32, w: u32, h: u32) {
     std::thread::spawn(move || {
         if let Err(e) = crate::record::start(&app, x, y, w, h) {
-            let _ = crate::record::stop(&app, true);
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             app.dialog()
                 .message(format!("{e:#}"))
@@ -333,13 +332,7 @@ pub fn record_mute(app: AppHandle, source: String, mute: bool) {
 
 #[tauri::command]
 pub fn record_stop(app: AppHandle, cancel: bool) {
-    std::thread::spawn(move || {
-        if cancel {
-            let _ = crate::record::stop(&app, true);
-        } else {
-            crate::record::finish_and_show(&app);
-        }
-    });
+    std::thread::spawn(move || crate::record::finish(&app, cancel));
 }
 
 // ---------------- 文件（录屏结果、GIF） ----------------

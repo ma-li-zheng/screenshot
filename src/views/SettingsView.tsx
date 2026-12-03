@@ -19,6 +19,7 @@ interface Settings {
   recordCursor: boolean;
   recordSystemAudio: boolean;
   recordMic: boolean;
+  recordBackground: boolean;
   translateProvider: string;
   translateTarget: string;
   azureRegion: string;
@@ -231,7 +232,22 @@ export function SettingsView() {
           麦克风
         </label>
       </div>
-      <div className="hint">声音来源在开始录制时确定；录制中可以在控制条上静音。视频保存到上面的保存目录（MP4）。</div>
+      <div className="hint">声音来源在开始录制时确定。常规录制可以在控制条上静音。</div>
+      <div className="row">
+        <label>录制方式</label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={s.recordBackground}
+            onChange={(e) => set("recordBackground", e.target.checked)}
+            aria-describedby="record-background-hint"
+          />
+          后台录制
+        </label>
+      </div>
+      <div className="hint" id="record-background-hint">
+        隐藏录制边框和控制条。用录屏快捷键或托盘菜单停止，MP4 直接存入保存目录。
+      </div>
 
       <h2>启动</h2>
       <div className="row">

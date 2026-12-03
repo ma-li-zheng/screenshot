@@ -8,6 +8,7 @@ const settings = {
   recordCursor: true,
   recordSystemAudio: true,
   recordMic: false,
+  recordBackground: false,
   saveDir: "C:\\Users\\me\\Pictures\\Screenshot",
   imageFormat: "png",
   fileNamePrefix: "Screenshot",

@@ -6,14 +6,15 @@ use crate::state::AppState;
 use crate::{capture, windows_mgr};
 
 const TRAY_ID: &str = "main";
+const IDLE_TOOLTIP: &str = "Screenshot 截图";
 
-fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(app: &AppHandle, recording: bool) -> tauri::Result<Menu<tauri::Wry>> {
     let (cap, pin, rec) = {
         let st = app.state::<AppState>();
         let s = st.settings.lock().unwrap();
         (s.hotkey_capture.clone(), s.hotkey_pin.clone(), s.hotkey_record.clone())
     };
-    let rec_text = if crate::record::is_recording(app) {
+    let rec_text = if recording {
         format!("停止录屏\t{rec}")
     } else {
         format!("录屏\t{rec}")
@@ -33,10 +34,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_menu(app)?;
+    let menu = build_menu(app, false)?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(app.default_window_icon().unwrap().clone())
-        .tooltip("Screenshot 截图")
+        .tooltip(IDLE_TOOLTIP)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
@@ -62,9 +63,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 快捷键修改后刷新菜单上的提示
+/// 刷新快捷键提示和录制状态
 pub fn refresh(app: &AppHandle) {
-    if let (Some(tray), Ok(menu)) = (app.tray_by_id(TRAY_ID), build_menu(app)) {
-        let _ = tray.set_menu(Some(menu));
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let recording = crate::record::is_recording(app);
+        if let Ok(menu) = build_menu(app, recording) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let tooltip = if recording { "Screenshot 正在录屏" } else { IDLE_TOOLTIP };
+        let _ = tray.set_tooltip(Some(tooltip));
     }
 }

@@ -267,8 +267,8 @@ pub fn prewarm(app: &AppHandle) {
 }
 
 /// 结束截图：隐藏所有遮罩、释放截图数据
-pub fn end(app: &AppHandle) {
-    finish(app, None, CaptureReply::Cancelled);
+pub fn end(app: &AppHandle) -> bool {
+    finish(app, None, CaptureReply::Cancelled)
 }
 
 pub(crate) fn end_session(app: &AppHandle, id: u64, reply: CaptureReply) -> bool {
