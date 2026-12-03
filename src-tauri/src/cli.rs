@@ -122,6 +122,9 @@ fn run_capture(output: &Path) -> Result<bool> {
                 Ok(())
             };
             save().with_context(|| format!("无法保存图片到 {}", output.display()))?;
+            if let Err(err) = crate::clipboard::set_saved_image(&output, &png) {
+                eprintln!("图片已保存，复制到剪贴板失败：{err:#}");
+            }
             println!("{}", output.display());
             Ok(true)
         }

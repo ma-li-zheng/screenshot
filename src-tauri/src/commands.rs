@@ -377,7 +377,7 @@ pub fn file_info(app: AppHandle, id: String) -> CmdResult<FileInfo> {
 #[tauri::command]
 pub fn file_copy(app: AppHandle, id: String) -> CmdResult<()> {
     let p = file_path(&app, &id)?;
-    crate::win32::copy_files_to_clipboard(&[p]).map_err(err)
+    clipboard::copy_file(&p).map_err(err)
 }
 
 #[tauri::command]

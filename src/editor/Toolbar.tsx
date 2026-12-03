@@ -92,7 +92,7 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
           <button title="钉在屏幕上" onClick={() => onAction("pin")}>
             <Pin size={18} />
           </button>
-          <button title="保存 (Ctrl+S)" onClick={() => onAction("save")}>
+          <button title="保存并复制到剪贴板 (Ctrl+S)" onClick={() => onAction("save")}>
             <Download size={18} />
           </button>
           <span className="sep" />
@@ -101,7 +101,7 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
       <button title={mode === "image" ? "关闭" : "退出截图 (Esc)"} className="danger" onClick={() => onAction("cancel")}>
         <X size={18} />
       </button>
-      <button title={mode === "cli" ? "保存 PNG (Enter)" : "完成，复制到剪贴板 (Enter)"} className="primary" onClick={() => onAction("done")}>
+      <button title={mode === "cli" ? "保存 PNG 并复制到剪贴板 (Enter)" : "完成，复制到剪贴板 (Enter)"} className="primary" onClick={() => onAction("done")}>
         <Check size={18} />
         <span>{mode === "cli" ? "保存" : "完成"}</span>
       </button>

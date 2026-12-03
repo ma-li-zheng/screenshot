@@ -108,8 +108,14 @@ export function OcrView() {
     if (!c) return;
     const blob = await new Promise<Blob | null>((r) => c.toBlob(r, "image/png"));
     if (!blob) return;
-    const ok = await outputImage(new Uint8Array(await blob.arrayBuffer()), action, window.screenX * devicePixelRatio + 60, window.screenY * devicePixelRatio + 60);
-    if (ok && action === "copy") say("译文图已复制");
+    try {
+      const ok = await outputImage(new Uint8Array(await blob.arrayBuffer()), action, window.screenX * devicePixelRatio + 60, window.screenY * devicePixelRatio + 60);
+      if (!ok) return;
+      if (action === "copy") say("译文图已复制");
+      if (action === "save") say("已保存并复制到剪贴板");
+    } catch (e) {
+      say(errorText(e));
+    }
   };
 
   const copy = async (t: string) => {

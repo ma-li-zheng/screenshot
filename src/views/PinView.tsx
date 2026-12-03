@@ -3,7 +3,7 @@ import { PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
 import { Menu, Submenu } from "@tauri-apps/api/menu";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useRef, useState } from "react";
-import { shotUrl, type ImageWin } from "../lib/ipc";
+import { errorText, shotUrl, type ImageWin } from "../lib/ipc";
 
 const win = getCurrentWebviewWindow();
 /** 与后端 PIN_MARGIN 一致 */
@@ -35,6 +35,14 @@ export function PinView() {
   };
 
   const close = () => invoke("image_close");
+
+  const save = async () => {
+    try {
+      if (await invoke<boolean>("pin_save")) flash("已保存并复制到剪贴板");
+    } catch (e) {
+      flash(errorText(e));
+    }
+  };
 
   /** 以 (clientX, clientY) 为锚点缩放 */
   const applyZoom = async (next: number, cx?: number, cy?: number) => {
@@ -70,7 +78,7 @@ export function PinView() {
       else if (ctrl && e.key.toLowerCase() === "c") invoke("pin_copy").then(() => flash("已复制"));
       else if (ctrl && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        invoke("pin_save");
+        save();
       } else if (e.key === "0" && ctrl) applyZoom(1);
     };
     window.addEventListener("keydown", onKey);
@@ -86,7 +94,7 @@ export function PinView() {
     const menu = await Menu.new({
       items: [
         { id: "copy", text: "复制\tCtrl+C", action: () => invoke("pin_copy").then(() => flash("已复制")) },
-        { id: "save", text: "另存为…\tCtrl+S", action: () => invoke("pin_save") },
+        { id: "save", text: "另存为…\tCtrl+S", action: save },
         { item: "Separator" },
         await Submenu.new({ text: "不透明度", items: [pct(100), pct(80), pct(60), pct(40), pct(20)] }),
         { id: "zoom1", text: "恢复原始大小\tCtrl+0", action: () => applyZoom(1) },

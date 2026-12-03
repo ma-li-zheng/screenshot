@@ -71,7 +71,7 @@ export function ImageView() {
       const ok = await outputImage(png, action, pos.x + 40, pos.y + 40);
       if (!ok) return;
       if (action === "copy") say("已复制到剪贴板");
-      if (action === "save") say("已保存");
+      if (action === "save") say("已保存并复制到剪贴板");
     } catch (e) {
       say(errorText(e));
     } finally {

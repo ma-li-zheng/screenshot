@@ -1,6 +1,8 @@
 //! 贴图窗口、图片结果窗口（OCR / 翻译 / 长图编辑）、设置窗口
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
+use anyhow::Context;
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -181,7 +183,7 @@ fn default_file_name(app: &AppHandle) -> (PathBuf, String, String) {
     (PathBuf::from(s.save_dir), name, ext.to_string())
 }
 
-/// 弹出另存为对话框并写入文件。返回 false 表示用户取消
+/// 弹出另存为对话框，保存后复制图片。返回 false 表示用户取消
 pub fn save_png_dialog(app: &AppHandle, parent: &WebviewWindow, png: &[u8]) -> anyhow::Result<bool> {
     let (dir, name, ext) = default_file_name(app);
     let _ = std::fs::create_dir_all(&dir);
@@ -201,6 +203,7 @@ pub fn save_png_dialog(app: &AppHandle, parent: &WebviewWindow, png: &[u8]) -> a
     };
     let path = path.into_path()?;
     write_image(&path, png)?;
+    clipboard::set_saved_image(&path, png).context("图片已保存，复制到剪贴板失败")?;
     Ok(true)
 }
 
@@ -212,8 +215,9 @@ pub fn write_image(path: &std::path::Path, png: &[u8]) -> anyhow::Result<()> {
         .unwrap_or(false);
     if is_jpg {
         let img = image::DynamicImage::ImageRgba8(clipboard::decode_png(png)?).to_rgb8();
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = BufWriter::new(std::fs::File::create(path)?);
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 92).encode_image(&img)?;
+        f.flush()?;
     } else {
         std::fs::write(path, png)?;
     }

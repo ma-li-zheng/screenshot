@@ -4268,6 +4268,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "chrono",
+ "clipboard-win",
  "dirs 6.0.0",
  "futures-util",
  "hex",
