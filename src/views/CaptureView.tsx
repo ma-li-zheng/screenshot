@@ -37,7 +37,7 @@ interface CaptureInfo {
   monitor: MonitorInfo;
   focus: boolean;
   cursor: [number, number] | null;
-  /** shot：截图；record：选择录屏区域 */
+  /** shot：截图；record：选择录屏区域；cli：命令行截图 */
   mode: string;
 }
 interface Session {
@@ -229,7 +229,7 @@ export function CaptureView() {
       } catch (e) {
         if (request.signal.aborted) return;
         console.error(e);
-        await invoke("capture_end").catch(console.error);
+        await invoke("capture_end", { session: v.session, error: errorText(e) }).catch(console.error);
       }
     },
     [clearBackground, findRect, resetLocal],
@@ -261,7 +261,7 @@ export function CaptureView() {
   }, [begin, clearBackground, resetLocal]);
 
   const finish = useCallback(() => {
-    invoke("capture_end");
+    invoke("capture_end", { session: session.current });
   }, []);
 
   const act = useCallback(
@@ -283,14 +283,14 @@ export function CaptureView() {
         await invoke("record_start", { x: sx, y: sy, w: Math.round(sel.w * dpr), h: Math.round(sel.h * dpr) });
         return;
       }
-      const action: OutputAction = a === "done" ? "copy" : (a as OutputAction);
+      const action: OutputAction = info.mode === "cli" ? "cli" : a === "done" ? "copy" : (a as OutputAction);
       const isCurrentCapture = () => session.current === info.session && imageRequest.current !== null;
       busy.current = true;
       try {
         const png = await exportPng(bgRef.current!, layerRef.current, sel, dpr);
         if (!isCurrentCapture()) return;
-        const ok = await outputImage(png, action, sx, sy);
-        if (ok && isCurrentCapture()) finish();
+        const ok = await outputImage(png, action, sx, sy, action === "cli" ? info.session : undefined);
+        if (ok && action !== "cli" && isCurrentCapture()) finish();
       } catch (e) {
         if (isCurrentCapture()) setToast(errorText(e));
       } finally {
@@ -569,7 +569,7 @@ export function CaptureView() {
               </div>
             </div>
           ) : (
-            <Toolbar mode="capture" style={tbStyle} onAction={act} propsBelow={propsBelow} />
+            <Toolbar mode={info?.mode === "cli" ? "cli" : "capture"} style={tbStyle} onAction={act} propsBelow={propsBelow} />
           )}
         </div>
       )}

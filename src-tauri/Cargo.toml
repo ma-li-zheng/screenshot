@@ -1,5 +1,6 @@
 [package]
 name = "screenshot"
+default-run = "screenshot"
 version = "1.0.0"
 description = "截图工具"
 edition = "2021"
@@ -33,7 +34,10 @@ hex = "0.4"
 chrono = "0.4"
 keyring = { version = "3", features = ["windows-native"] }
 dirs = "6"
-tokio = { version = "1", features = ["time", "rt"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
 windows-capture = "2"
 wasapi = "0.26"
 

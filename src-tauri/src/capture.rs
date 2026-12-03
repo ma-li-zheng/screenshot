@@ -5,7 +5,9 @@ use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
 };
+use tokio::sync::oneshot;
 
+use crate::cli::CaptureReply;
 use crate::state::AppState;
 use crate::win32::{self, Rect};
 
@@ -40,8 +42,14 @@ pub struct CaptureSession {
     pub focus: usize,
     /// 光标位置（相对 focus 显示器，物理像素）
     pub cursor: (i32, i32),
-    /// shot（截图）| record（选择录屏区域）
+    /// shot（截图）| record（选择录屏区域）| cli（命令行截图）
     pub mode: String,
+}
+
+pub struct ActiveCapture {
+    pub view: CaptureSession,
+    pub ending: bool,
+    cli_reply: Option<oneshot::Sender<CaptureReply>>,
 }
 
 pub fn overlay_label(i: usize) -> String {
@@ -62,25 +70,48 @@ pub fn start(app: &AppHandle, delay_ms: u64) {
 }
 
 pub fn start_with_mode(app: &AppHandle, delay_ms: u64, mode: &'static str) {
+    start_capture(app, delay_ms, mode, None);
+}
+
+pub fn start_cli(app: &AppHandle, reply: oneshot::Sender<CaptureReply>) -> Option<u64> {
+    start_capture(app, 0, "cli", Some(reply))
+}
+
+fn start_capture(
+    app: &AppHandle,
+    delay_ms: u64,
+    mode: &'static str,
+    mut reply: Option<oneshot::Sender<CaptureReply>>,
+) -> Option<u64> {
     let st = app.state::<AppState>();
-    if st.capture_starting.swap(true, Ordering::AcqRel) {
-        return;
+    let already_starting = st.capture_starting.swap(true, Ordering::AcqRel);
+    if already_starting || is_active(app) {
+        if !already_starting {
+            st.capture_starting.store(false, Ordering::Release);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(CaptureReply::Failed("正在截图、长截图或录屏，请先结束当前操作".into()));
+        }
+        return None;
     }
-    if is_active(app) {
-        st.capture_starting.store(false, Ordering::Release);
-        return;
-    }
+    let id = st.next_id();
     let app = app.clone();
     std::thread::spawn(move || {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        if let Err(e) = start_inner(&app, mode) {
+        if let Err(e) = start_inner(&app, id, mode, &mut reply) {
             eprintln!("capture failed: {e:?}");
-            end(&app);
+            let message = format!("无法开始截图: {e}");
+            if let Some(reply) = reply {
+                let _ = reply.send(CaptureReply::Failed(message));
+            } else {
+                end_session(&app, id, CaptureReply::Failed(message));
+            }
         }
         app.state::<AppState>().capture_starting.store(false, Ordering::Release);
     });
+    Some(id)
 }
 
 struct Geo {
@@ -90,10 +121,15 @@ struct Geo {
     h: u32,
 }
 
-fn start_inner(app: &AppHandle, mode: &str) -> anyhow::Result<()> {
+fn start_inner(
+    app: &AppHandle,
+    id: u64,
+    mode: &str,
+    reply: &mut Option<oneshot::Sender<CaptureReply>>,
+) -> anyhow::Result<()> {
     let st = app.state::<AppState>();
-    let id = st.next_id();
     let monitors = xcap::Monitor::all()?;
+    anyhow::ensure!(!monitors.is_empty(), "找不到可用的显示器");
     let (cx, cy) = win32::cursor_pos();
     let wins = win32::enum_windows();
 
@@ -160,12 +196,24 @@ fn start_inner(app: &AppHandle, mode: &str) -> anyhow::Result<()> {
         cursor,
         mode: mode.to_string(),
     };
-    for (key, pixels) in screenshots {
-        st.put_blob(key, "application/octet-stream", pixels);
+    {
+        let mut active = st.capture.lock().unwrap();
+        if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            return Ok(());
+        }
+        for (key, pixels) in screenshots {
+            st.put_blob(key, "application/octet-stream", pixels);
+        }
+        *active = Some(ActiveCapture {
+            view: session.clone(),
+            ending: false,
+            cli_reply: reply.take(),
+        });
     }
-    *st.capture.lock().unwrap() = Some(session.clone());
     ensure_overlays(app, &geos)?;
-    app.emit("capture:begin", &session)?;
+    if st.capture.lock().unwrap().as_ref().is_some_and(|s| s.view.id == id && !s.ending) {
+        app.emit("capture:begin", &session)?;
+    }
     Ok(())
 }
 
@@ -220,15 +268,39 @@ pub fn prewarm(app: &AppHandle) {
 
 /// 结束截图：隐藏所有遮罩、释放截图数据
 pub fn end(app: &AppHandle) {
+    finish(app, None, CaptureReply::Cancelled);
+}
+
+pub(crate) fn end_session(app: &AppHandle, id: u64, reply: CaptureReply) -> bool {
+    finish(app, Some(id), reply)
+}
+
+fn finish(app: &AppHandle, expected_id: Option<u64>, reply: CaptureReply) -> bool {
     let st = app.state::<AppState>();
-    let session = st.capture.lock().unwrap().take();
+    let (id, sender) = {
+        let mut active = st.capture.lock().unwrap();
+        let Some(capture) = active.as_mut() else {
+            return false;
+        };
+        if capture.ending
+            || expected_id.is_some_and(|id| capture.view.id != id)
+            || (matches!(&reply, CaptureReply::Image(_)) && capture.cli_reply.is_none())
+        {
+            return false;
+        }
+        capture.ending = true;
+        (capture.view.id, capture.cli_reply.take())
+    };
     for (label, w) in app.webview_windows() {
         if label.starts_with("overlay-") {
             let _ = w.hide();
         }
     }
-    if let Some(s) = session {
-        st.remove_blobs_with_prefix(&format!("cap/{}/", s.id));
-    }
+    st.remove_blobs_with_prefix(&format!("cap/{id}/"));
     let _ = app.emit("capture:end", ());
+    st.capture.lock().unwrap().take();
+    if let Some(sender) = sender {
+        let _ = sender.send(reply);
+    }
+    true
 }

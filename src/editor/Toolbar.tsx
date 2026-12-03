@@ -43,8 +43,7 @@ export const PROPS_H = 36;
 
 interface Props {
   style?: CSSProperties;
-  /** capture 模式有长截图和取消，image 模式（长图编辑）没有长截图 */
-  mode: "capture" | "image";
+  mode: "capture" | "image" | "cli";
   onAction: (a: ToolbarAction) => void;
   propsBelow?: boolean;
 }
@@ -85,22 +84,26 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
           </button>
         </>
       )}
-      <button title="提取文字（识别后可翻译）" onClick={() => onAction("ocr")}>
-        <ScanText size={18} />
-      </button>
-      <button title="钉在屏幕上" onClick={() => onAction("pin")}>
-        <Pin size={18} />
-      </button>
-      <button title="保存 (Ctrl+S)" onClick={() => onAction("save")}>
-        <Download size={18} />
-      </button>
-      <span className="sep" />
-      <button title={mode === "capture" ? "退出截图 (Esc)" : "关闭"} className="danger" onClick={() => onAction("cancel")}>
+      {mode !== "cli" && (
+        <>
+          <button title="提取文字（识别后可翻译）" onClick={() => onAction("ocr")}>
+            <ScanText size={18} />
+          </button>
+          <button title="钉在屏幕上" onClick={() => onAction("pin")}>
+            <Pin size={18} />
+          </button>
+          <button title="保存 (Ctrl+S)" onClick={() => onAction("save")}>
+            <Download size={18} />
+          </button>
+          <span className="sep" />
+        </>
+      )}
+      <button title={mode === "image" ? "关闭" : "退出截图 (Esc)"} className="danger" onClick={() => onAction("cancel")}>
         <X size={18} />
       </button>
-      <button title="完成，复制到剪贴板 (Enter)" className="primary" onClick={() => onAction("done")}>
+      <button title={mode === "cli" ? "保存 PNG (Enter)" : "完成，复制到剪贴板 (Enter)"} className="primary" onClick={() => onAction("done")}>
         <Check size={18} />
-        <span>完成</span>
+        <span>{mode === "cli" ? "保存" : "完成"}</span>
       </button>
     </div>
   );

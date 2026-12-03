@@ -1,5 +1,6 @@
 mod blobs;
 mod capture;
+mod cli;
 mod clipboard;
 mod commands;
 mod ocr;
@@ -17,11 +18,15 @@ mod windows_mgr;
 
 use tauri::Manager;
 
+pub use cli::run_cli;
+
 pub fn run() {
     tauri::Builder::default()
-        // 必须最先注册：再次启动时只打开设置窗口
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            windows_mgr::open_settings(app);
+        // 必须最先注册，让 CLI 请求也能交给已有的托盘进程。
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !cli::dispatch(app, args.into_iter().skip(1)) {
+                windows_mgr::open_settings(app);
+            }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -54,7 +59,9 @@ pub fn run() {
                     .kind(MessageDialogKind::Warning)
                     .show(|_| {});
             }
-            capture::prewarm(&handle);
+            if !cli::dispatch(&handle, std::env::args().skip(1)) {
+                capture::prewarm(&handle);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

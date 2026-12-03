@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::capture::{CaptureSession, MonitorInfo};
+use crate::cli::CaptureReply;
 use crate::ocr::OcrLine;
 use crate::settings::{self, Settings, Usage};
 use crate::state::{AppState, ImageWin};
@@ -46,7 +47,9 @@ pub fn capture_view(s: &CaptureSession, label: &str) -> Option<CaptureView> {
 pub fn capture_info(app: AppHandle, window: WebviewWindow) -> Option<CaptureView> {
     let st = app.state::<AppState>();
     let s = st.capture.lock().unwrap();
-    s.as_ref().and_then(|s| capture_view(s, window.label()))
+    s.as_ref()
+        .filter(|s| !s.ending)
+        .and_then(|s| capture_view(&s.view, window.label()))
 }
 
 #[tauri::command]
@@ -55,8 +58,9 @@ pub fn capture_start(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn capture_end(app: AppHandle) {
-    capture::end(&app);
+pub fn capture_end(app: AppHandle, session: u64, error: Option<String>) {
+    let reply = error.map_or(CaptureReply::Cancelled, CaptureReply::Failed);
+    capture::end_session(&app, session, reply);
 }
 
 /// 前端把导出的 PNG 以原始字节传过来；动作通过请求头指定
@@ -75,10 +79,20 @@ pub async fn output_image(app: AppHandle, window: WebviewWindow, request: Reques
             .to_string()
     };
     let action = header("x-action");
+    let session = header("x-session").parse::<u64>().ok();
     let x: i32 = header("x-x").parse().unwrap_or(0);
     let y: i32 = header("x-y").parse().unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<bool> {
         match action.as_str() {
+            "cli" => {
+                let session = session.filter(|_| window.label().starts_with("overlay-"))
+                    .ok_or_else(|| anyhow::anyhow!("无效的命令行截图会话"))?;
+                anyhow::ensure!(
+                    capture::end_session(&app, session, CaptureReply::Image(png)),
+                    "命令行截图已结束"
+                );
+                Ok(true)
+            }
             "copy" => clipboard::set_png(&png).map(|_| true),
             "save" => windows_mgr::save_png_dialog(&app, &window, &png),
             "pin" => windows_mgr::create_pin(&app, png, x, y).map(|_| true),

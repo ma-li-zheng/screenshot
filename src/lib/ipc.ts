@@ -7,12 +7,17 @@ export function shotUrl(key: string): string {
   return `${base}${key}`;
 }
 
-export type OutputAction = "copy" | "save" | "pin" | "ocr" | "translate";
+export type OutputAction = "copy" | "save" | "pin" | "ocr" | "translate" | "cli";
 
 /** 把 PNG 交给后端：复制 / 保存 / 钉到屏幕 / 文字识别 / 翻译。返回 false 表示用户取消了保存 */
-export function outputImage(png: Uint8Array, action: OutputAction, x = 0, y = 0): Promise<boolean> {
+export function outputImage(png: Uint8Array, action: OutputAction, x = 0, y = 0, session?: number): Promise<boolean> {
   return invoke<boolean>("output_image", png, {
-    headers: { "x-action": action, "x-x": String(Math.round(x)), "x-y": String(Math.round(y)) },
+    headers: {
+      "x-action": action,
+      "x-x": String(Math.round(x)),
+      "x-y": String(Math.round(y)),
+      ...(session === undefined ? {} : { "x-session": String(session) }),
+    },
   });
 }
 

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::capture::CaptureSession;
+use crate::capture::ActiveCapture;
 use crate::scroll::ScrollHandle;
 use crate::settings::Settings;
 
@@ -27,7 +27,7 @@ pub struct ImageWin {
 
 pub struct AppState {
     pub blobs: Mutex<HashMap<String, Blob>>,
-    pub capture: Mutex<Option<CaptureSession>>,
+    pub capture: Mutex<Option<ActiveCapture>>,
     pub capture_starting: AtomicBool,
     pub settings: Mutex<Settings>,
     pub scroll: Mutex<Option<ScrollHandle>>,
