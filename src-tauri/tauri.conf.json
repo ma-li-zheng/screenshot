@@ -38,6 +38,7 @@
         "languages": ["SimpChinese"],
         "displayLanguageSelector": false,
         "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
         "template": "installer.nsi"
       }
     }
