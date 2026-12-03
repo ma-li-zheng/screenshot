@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { applyPalette, GIFEncoder, quantize } from "gifenc";
 import { Copy, FileImage, FolderOpen, Save } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { errorText, shotUrl } from "../lib/ipc";
+import type { GifRequest } from "./gifWorker";
 
 interface FileInfo {
   id: string;
@@ -13,6 +13,14 @@ interface FileInfo {
 
 const sizeText = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
+function encodeGif(worker: Worker, request: GifRequest): Promise<Uint8Array | null> {
+  return new Promise((resolve, reject) => {
+    worker.onmessage = ({ data }) => resolve(data);
+    worker.onerror = (e) => reject(new Error(e.message || "GIF 编码失败"));
+    worker.postMessage(request, "pixels" in request ? [request.pixels.buffer] : []);
+  });
+}
+
 /** 录屏完成窗口 */
 export function VideoView({ id }: { id: string }) {
   const [info, setInfo] = useState<FileInfo | null>(null);
@@ -21,6 +29,7 @@ export function VideoView({ id }: { id: string }) {
   const [gifWidth, setGifWidth] = useState(640);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const encoding = useRef(false);
   const cancelRef = useRef(false);
 
   useEffect(() => {
@@ -42,22 +51,24 @@ export function VideoView({ id }: { id: string }) {
     }
   };
 
-  /** 在页面里逐帧解码视频，用 gifenc 编码为 GIF */
+  /** 在页面里逐帧解码视频，在 Worker 中编码 GIF */
   const makeGif = async () => {
     const src = videoRef.current;
-    if (!src || !info) return;
+    if (!src || !info || encoding.current) return;
+    encoding.current = true;
     cancelRef.current = false;
     setGif(null);
     setProgress(0);
+    const v = document.createElement("video");
+    let worker: Worker | undefined;
     try {
-      const v = document.createElement("video");
       v.crossOrigin = "anonymous";
       v.muted = true;
       v.preload = "auto";
-      v.src = shotUrl(`file/${id}`);
       await new Promise<void>((res, rej) => {
         v.onloadeddata = () => res();
         v.onerror = () => rej(new Error("视频加载失败"));
+        v.src = shotUrl(`file/${id}`);
       });
       const fps = 10;
       const w = Math.min(gifWidth, v.videoWidth) & ~1;
@@ -66,25 +77,36 @@ export function VideoView({ id }: { id: string }) {
       canvas.width = w;
       canvas.height = h;
       const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-      const enc = GIFEncoder();
+      worker = new Worker(new URL("./gifWorker.ts", import.meta.url), { type: "module" });
       const total = Math.max(1, Math.floor(v.duration * fps));
       for (let i = 0; i < total; i++) {
         if (cancelRef.current) throw new Error("已取消");
-        v.currentTime = Math.min(v.duration - 0.001, i / fps);
-        await new Promise<void>((res) => (v.onseeked = () => res()));
+        const time = Math.max(0, Math.min(v.duration - 0.001, i / fps));
+        if (v.currentTime !== time || v.seeking) {
+          await new Promise<void>((res, rej) => {
+            v.onseeked = () => res();
+            v.onerror = () => rej(new Error("视频读取失败"));
+            v.currentTime = time;
+          });
+        }
         ctx.drawImage(v, 0, 0, w, h);
         const { data } = ctx.getImageData(0, 0, w, h);
-        const palette = quantize(data, 256);
-        enc.writeFrame(applyPalette(data, palette), w, h, { palette, delay: 1000 / fps });
+        await encodeGif(worker, { pixels: data, width: w, height: h, delay: 1000 / fps });
         setProgress((i + 1) / total);
       }
-      enc.finish();
-      const bytes = enc.bytes();
+      if (cancelRef.current) throw new Error("已取消");
+      const bytes = await encodeGif(worker, { finish: true });
+      if (!bytes) throw new Error("GIF 编码失败");
+      if (cancelRef.current) throw new Error("已取消");
       const gifId = await invoke<string>("gif_save", bytes, { headers: { "x-source": id } });
       setGif(await invoke<FileInfo>("file_info", { id: gifId }));
     } catch (e) {
       say(errorText(e), false);
     } finally {
+      worker?.terminate();
+      v.removeAttribute("src");
+      v.load();
+      encoding.current = false;
       setProgress(null);
     }
   };

@@ -1,5 +1,5 @@
 import type Konva from "konva";
-import { forwardRef } from "react";
+import { forwardRef, memo } from "react";
 import { Arrow, Circle, Ellipse, Group, Layer, Line, Rect, Shape as KShape, Text } from "react-konva";
 import { effectCanvas } from "./effects";
 import { useEditor } from "./store";
@@ -38,7 +38,7 @@ export const AnnotationLayer = forwardRef<Konva.Layer, Props>(function Annotatio
   );
 });
 
-function ShapeNode({ s, bg, dpr, selected }: { s: Shape; bg: HTMLCanvasElement | null; dpr: number; selected: boolean }) {
+const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected }: { s: Shape; bg: HTMLCanvasElement | null; dpr: number; selected: boolean }) {
   const update = useEditor((st) => st.update);
   const common = {
     id: s.id,
@@ -164,4 +164,4 @@ function ShapeNode({ s, bg, dpr, selected }: { s: Shape; bg: HTMLCanvasElement |
         />
       );
   }
-}
+});

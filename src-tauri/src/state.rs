@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +28,7 @@ pub struct ImageWin {
 pub struct AppState {
     pub blobs: Mutex<HashMap<String, Blob>>,
     pub capture: Mutex<Option<CaptureSession>>,
+    pub capture_starting: AtomicBool,
     pub settings: Mutex<Settings>,
     pub scroll: Mutex<Option<ScrollHandle>>,
     pub images: Mutex<HashMap<String, ImageWin>>,
@@ -43,6 +44,7 @@ impl AppState {
         Self {
             blobs: Mutex::new(HashMap::new()),
             capture: Mutex::new(None),
+            capture_starting: AtomicBool::new(false),
             settings: Mutex::new(settings),
             scroll: Mutex::new(None),
             images: Mutex::new(HashMap::new()),

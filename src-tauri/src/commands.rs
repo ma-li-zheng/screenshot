@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::ipc::{InvokeBody, Request};
@@ -129,7 +130,7 @@ pub fn image_close(app: AppHandle, window: WebviewWindow) {
     windows_mgr::close_image_window(&app, window.label());
 }
 
-fn image_png(app: &AppHandle, label: &str) -> CmdResult<Vec<u8>> {
+fn image_png(app: &AppHandle, label: &str) -> CmdResult<Arc<Vec<u8>>> {
     let st = app.state::<AppState>();
     let key = st
         .images
@@ -139,13 +140,16 @@ fn image_png(app: &AppHandle, label: &str) -> CmdResult<Vec<u8>> {
         .map(|i| i.key.clone())
         .ok_or("图片不存在")?;
     let blob = st.get_blob(&key).ok_or("图片不存在")?;
-    Ok(blob.data.as_ref().clone())
+    Ok(blob.data)
 }
 
 #[tauri::command]
 pub async fn pin_copy(app: AppHandle, window: WebviewWindow) -> CmdResult<()> {
     let png = image_png(&app, window.label())?;
-    clipboard::set_png(&png).map_err(err)
+    tauri::async_runtime::spawn_blocking(move || clipboard::set_png(&png))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -397,7 +401,7 @@ pub async fn file_save_as(app: AppHandle, window: WebviewWindow, id: String) -> 
 
 /// 保存前端生成的 GIF：与原视频同目录同名，返回新文件的 id
 #[tauri::command]
-pub fn gif_save(app: AppHandle, request: Request<'_>) -> CmdResult<String> {
+pub async fn gif_save(app: AppHandle, request: Request<'_>) -> CmdResult<String> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("需要 GIF 数据".into());
     };
@@ -408,18 +412,35 @@ pub fn gif_save(app: AppHandle, request: Request<'_>) -> CmdResult<String> {
         .unwrap_or_default()
         .to_string();
     let src = file_path(&app, &src_id)?;
-    let mut dst = src.with_extension("gif");
-    let mut n = 2;
-    while dst.exists() {
-        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        dst = src.with_file_name(format!("{stem}_{n}.gif"));
-        n += 1;
-    }
-    std::fs::write(&dst, bytes).map_err(err)?;
-    let st = app.state::<AppState>();
-    let id = st.next_id().to_string();
-    st.files.lock().unwrap().insert(id.clone(), dst);
-    Ok(id)
+    let bytes = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{ErrorKind, Write};
+
+        let stem = src.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let mut dst = src.with_extension("gif");
+        let mut n = 2;
+        let mut file = loop {
+            match std::fs::File::create_new(&dst) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    dst = src.with_file_name(format!("{stem}_{n}.gif"));
+                    n += 1;
+                }
+                Err(e) => return Err(err(e)),
+            }
+        };
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&dst);
+            return Err(err(e));
+        }
+        let st = app.state::<AppState>();
+        let id = st.next_id().to_string();
+        st.files.lock().unwrap().insert(id.clone(), dst);
+        Ok(id)
+    })
+    .await
+    .map_err(err)?
 }
 
 // ---------------- 设置 ----------------

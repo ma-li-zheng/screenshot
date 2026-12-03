@@ -23,20 +23,31 @@ export function ImageView() {
   const [ready, setReady] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const drawing = useRef(false);
+  const exporting = useRef(false);
   const dpr = window.devicePixelRatio || 1;
 
   useEffect(() => {
+    const request = new AbortController();
     invoke<ImageWin | null>("image_info").then(async (v) => {
-      if (!v) return;
+      if (!v || request.signal.aborted) return;
       setInfo(v);
-      const blob = await (await fetch(shotUrl(v.key))).blob();
-      const bmp = await createImageBitmap(blob);
-      const c = bgRef.current!;
-      c.width = bmp.width;
-      c.height = bmp.height;
-      c.getContext("2d")!.drawImage(bmp, 0, 0);
-      setReady(true);
+      const response = await fetch(shotUrl(v.key), { signal: request.signal });
+      if (!response.ok) throw new Error("无法读取图片");
+      const bmp = await createImageBitmap(await response.blob());
+      try {
+        const c = bgRef.current;
+        if (!c || request.signal.aborted) return;
+        c.width = bmp.width;
+        c.height = bmp.height;
+        c.getContext("2d")!.drawImage(bmp, 0, 0);
+        setReady(true);
+      } finally {
+        bmp.close();
+      }
+    }).catch((e) => {
+      if (!request.signal.aborted) setToast(errorText(e));
     });
+    return () => request.abort();
   }, []);
 
   const region: Rect | null = info ? { x: 0, y: 0, w: info.width / dpr, h: info.height / dpr } : null;
@@ -51,7 +62,8 @@ export function ImageView() {
     if (a === "undo") return st.undo();
     if (a === "redo") return st.redo();
     if (a === "cancel") return invoke("image_close");
-    if (!region || !bgRef.current) return;
+    if (!ready || !region || !bgRef.current || exporting.current) return;
+    exporting.current = true;
     const action: OutputAction = a === "done" ? "copy" : (a as OutputAction);
     try {
       const png = await exportPng(bgRef.current, layerRef.current, region, dpr);
@@ -62,6 +74,8 @@ export function ImageView() {
       if (action === "save") say("已保存");
     } catch (e) {
       say(errorText(e));
+    } finally {
+      exporting.current = false;
     }
   };
 

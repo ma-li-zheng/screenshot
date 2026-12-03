@@ -29,7 +29,7 @@ pub fn run() {
             None,
         ))
         .plugin(shortcut::plugin())
-        .register_uri_scheme_protocol("shot", blobs::protocol)
+        .register_asynchronous_uri_scheme_protocol("shot", blobs::protocol)
         .on_window_event(|window, event| {
             // 用户点窗口右上角关闭时，释放该窗口的图片
             if let tauri::WindowEvent::Destroyed = event {

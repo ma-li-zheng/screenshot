@@ -1,6 +1,10 @@
 /** 马赛克、模糊画笔用的底图：基于原始截图预先生成，画笔以 pattern 方式"刷"出来 */
 const cache = new WeakMap<HTMLCanvasElement, { mosaic?: HTMLCanvasElement; blur?: HTMLCanvasElement }>();
 
+export function clearEffects(bg: HTMLCanvasElement) {
+  cache.delete(bg);
+}
+
 export function effectCanvas(bg: HTMLCanvasElement, kind: "mosaic" | "blur", dpr: number): HTMLCanvasElement {
   let entry = cache.get(bg);
   if (!entry) {

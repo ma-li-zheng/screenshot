@@ -1,4 +1,6 @@
 //! 截图主流程：截取所有显示器 → 显示遮罩窗口 → 前端选区和批注
+use std::sync::atomic::Ordering;
+
 use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
@@ -60,7 +62,12 @@ pub fn start(app: &AppHandle, delay_ms: u64) {
 }
 
 pub fn start_with_mode(app: &AppHandle, delay_ms: u64, mode: &'static str) {
+    let st = app.state::<AppState>();
+    if st.capture_starting.swap(true, Ordering::AcqRel) {
+        return;
+    }
     if is_active(app) {
+        st.capture_starting.store(false, Ordering::Release);
         return;
     }
     let app = app.clone();
@@ -72,6 +79,7 @@ pub fn start_with_mode(app: &AppHandle, delay_ms: u64, mode: &'static str) {
             eprintln!("capture failed: {e:?}");
             end(&app);
         }
+        app.state::<AppState>().capture_starting.store(false, Ordering::Release);
     });
 }
 
@@ -91,6 +99,7 @@ fn start_inner(app: &AppHandle, mode: &str) -> anyhow::Result<()> {
 
     let mut infos = Vec::new();
     let mut geos = Vec::new();
+    let mut screenshots = Vec::with_capacity(monitors.len());
     let mut focus = 0;
     let mut cursor = (0, 0);
     for (i, m) in monitors.iter().enumerate() {
@@ -100,7 +109,7 @@ fn start_inner(app: &AppHandle, mode: &str) -> anyhow::Result<()> {
         // 截图尺寸以实际图像为准
         let (w, h) = (img.width(), img.height());
         let key = format!("cap/{id}/{i}");
-        st.put_blob(&key, "application/octet-stream", img.into_raw());
+        screenshots.push((key.clone(), img.into_raw()));
 
         let mon = Rect {
             x,
@@ -151,6 +160,9 @@ fn start_inner(app: &AppHandle, mode: &str) -> anyhow::Result<()> {
         cursor,
         mode: mode.to_string(),
     };
+    for (key, pixels) in screenshots {
+        st.put_blob(key, "application/octet-stream", pixels);
+    }
     *st.capture.lock().unwrap() = Some(session.clone());
     ensure_overlays(app, &geos)?;
     app.emit("capture:begin", &session)?;

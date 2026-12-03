@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
 
 use tauri::http::{Request, Response, StatusCode};
-use tauri::{Manager, Runtime, UriSchemeContext};
+use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use crate::state::AppState;
 
@@ -16,9 +16,14 @@ fn not_found() -> Response<Cow<'static, [u8]>> {
 
 /// shot:// 协议：前端用 http://shot.localhost/<key> 读取内存中的截图数据，
 /// 或用 http://shot.localhost/file/<id> 读取本地文件（录屏结果，支持 Range 以便拖动进度）
-pub fn protocol<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+pub fn protocol<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: Request<Vec<u8>>, responder: UriSchemeResponder) {
+    let app = ctx.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || responder.respond(serve(&app, req)));
+}
+
+fn serve<R: Runtime>(app: &AppHandle<R>, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let key = req.uri().path().trim_start_matches('/').to_string();
-    let state = ctx.app_handle().state::<AppState>();
+    let state = app.state::<AppState>();
     if let Some(id) = key.strip_prefix("file/") {
         let path = state.files.lock().unwrap().get(id).cloned();
         return match path {

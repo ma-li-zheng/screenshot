@@ -56,7 +56,7 @@ struct Shared {
     clock: Mutex<Clock>,
     encoder: Mutex<Option<VideoEncoder>>,
     /// 最近一帧（BGRA，自下而上），画面静止时重复发送
-    last_frame: Mutex<Option<Vec<u8>>>,
+    last_frame: Mutex<Option<Arc<Vec<u8>>>>,
     last_ts: Mutex<i64>,
     frame_interval: i64,
     /// 选区（相对显示器的物理像素），宽高为偶数
@@ -133,7 +133,7 @@ impl GraphicsCaptureApiHandler for Recorder {
             flipped[dst..dst + row].copy_from_slice(line);
         }
         sh.send_frame(&flipped, ts);
-        *sh.last_frame.lock().unwrap() = Some(flipped);
+        *sh.last_frame.lock().unwrap() = Some(Arc::new(flipped));
         Ok(())
     }
 }

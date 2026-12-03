@@ -7,6 +7,7 @@ import { Layer, Rect as KRect, Stage } from "react-konva";
 import { X } from "lucide-react";
 import { AnnotationLayer } from "../editor/AnnotationLayer";
 import { beginDraw, editorKey, endDraw, moveDraw } from "../editor/drawing";
+import { clearEffects } from "../editor/effects";
 import { exportPng } from "../editor/exportImage";
 import { useEditor } from "../editor/store";
 import { TextEditor } from "../editor/TextEditor";
@@ -118,7 +119,9 @@ export function CaptureView() {
   const layerRef = useRef<Konva.Layer>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const pixels = useRef<Uint8ClampedArray | null>(null);
+  const imageRequest = useRef<AbortController | null>(null);
   const session = useRef(0);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const press = useRef<{ x: number; y: number } | null>(null);
   const op = useRef<Op>(null);
 
@@ -171,6 +174,7 @@ export function CaptureView() {
     setSel(null);
     setHover(null);
     setMouse(null);
+    pointer.current = null;
     setToast(null);
     op.current = null;
     press.current = null;
@@ -178,32 +182,57 @@ export function CaptureView() {
     setDragging(false);
   }, []);
 
+  const clearBackground = useCallback(() => {
+    imageRequest.current?.abort();
+    imageRequest.current = null;
+    pixels.current = null;
+    const c = bgRef.current;
+    if (c) {
+      clearEffects(c);
+      c.width = 0;
+      c.height = 0;
+    }
+  }, []);
+
   const begin = useCallback(
     async (v: CaptureInfo) => {
-      if (session.current === v.session) return;
+      if (session.current >= v.session) return;
       session.current = v.session;
+      clearBackground();
       resetLocal();
+      setInfo(null);
+      const request = new AbortController();
+      imageRequest.current = request;
       const m = v.monitor;
-      const buf = await (await fetch(shotUrl(m.key))).arrayBuffer();
-      const data = new Uint8ClampedArray(buf);
-      const c = bgRef.current!;
-      c.width = m.width;
-      c.height = m.height;
-      c.getContext("2d")!.putImageData(new ImageData(data, m.width, m.height), 0, 0);
-      pixels.current = data;
-      setSize({ w: window.innerWidth, h: window.innerHeight });
-      setInfo(v);
-      setPhase("hover");
-      if (v.cursor) {
-        const d = window.devicePixelRatio || 1;
-        const p = { x: v.cursor[0] / d, y: v.cursor[1] / d };
-        setMouse(p);
-        setHover(findRect(m, p.x, p.y));
+      try {
+        const response = await fetch(shotUrl(m.key), { signal: request.signal });
+        if (!response.ok) throw new Error("无法读取截图");
+        const data = new Uint8ClampedArray(await response.arrayBuffer());
+        const c = bgRef.current;
+        if (request.signal.aborted || !c) return;
+        c.width = m.width;
+        c.height = m.height;
+        c.getContext("2d")!.putImageData(new ImageData(data, m.width, m.height), 0, 0);
+        pixels.current = data;
+        setSize({ w: window.innerWidth, h: window.innerHeight });
+        setInfo(v);
+        setPhase("hover");
+        if (v.cursor) {
+          const d = window.devicePixelRatio || 1;
+          const p = { x: v.cursor[0] / d, y: v.cursor[1] / d };
+          pointer.current = p;
+          setMouse(p);
+          setHover(findRect(m, p.x, p.y));
+        }
+        await win.show();
+        if (v.focus && !request.signal.aborted) await win.setFocus();
+      } catch (e) {
+        if (request.signal.aborted) return;
+        console.error(e);
+        await invoke("capture_end").catch(console.error);
       }
-      await win.show();
-      if (v.focus) await win.setFocus();
     },
-    [findRect, resetLocal],
+    [clearBackground, findRect, resetLocal],
   );
 
   useEffect(() => {
@@ -215,21 +244,21 @@ export function CaptureView() {
       begin({ session: s.id, monitor: m, focus: s.focus === idx, cursor: s.focus === idx ? s.cursor : null, mode: s.mode });
     });
     const un2 = listen("capture:end", () => {
+      clearBackground();
       resetLocal();
       setInfo(null);
-      const c = bgRef.current;
-      if (c) c.getContext("2d")?.clearRect(0, 0, c.width, c.height);
     });
     // 窗口刚创建时可能错过事件，主动查询一次
     invoke<CaptureInfo | null>("capture_info").then((v) => v && begin(v));
     const onResize = () => setSize({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener("resize", onResize);
     return () => {
+      clearBackground();
       un1.then((f) => f());
       un2.then((f) => f());
       window.removeEventListener("resize", onResize);
     };
-  }, [begin, resetLocal]);
+  }, [begin, clearBackground, resetLocal]);
 
   const finish = useCallback(() => {
     invoke("capture_end");
@@ -255,15 +284,17 @@ export function CaptureView() {
         return;
       }
       const action: OutputAction = a === "done" ? "copy" : (a as OutputAction);
+      const isCurrentCapture = () => session.current === info.session && imageRequest.current !== null;
       busy.current = true;
       try {
         const png = await exportPng(bgRef.current!, layerRef.current, sel, dpr);
+        if (!isCurrentCapture()) return;
         const ok = await outputImage(png, action, sx, sy);
-        busy.current = false;
-        if (ok) finish();
+        if (ok && isCurrentCapture()) finish();
       } catch (e) {
-        busy.current = false;
-        setToast(errorText(e));
+        if (isCurrentCapture()) setToast(errorText(e));
+      } finally {
+        if (isCurrentCapture()) busy.current = false;
       }
     },
     [finish],
@@ -344,6 +375,7 @@ export function CaptureView() {
       const hd = hitHandle(sel, p.x, p.y);
       if (hd) {
         op.current = { kind: "resize", handle: hd, orig: sel };
+        setMouse(p);
         setDragging(true);
         return;
       }
@@ -361,7 +393,8 @@ export function CaptureView() {
   const onMove = (e: Konva.KonvaEventObject<MouseEvent>) => {
     if (!info) return;
     const p = pos(e);
-    setMouse(p);
+    pointer.current = p;
+    if (phase !== "selected" || op.current?.kind === "resize") setMouse(p);
     if (phase === "hover") {
       setHover(findRect(info.monitor, p.x, p.y));
       return;
@@ -443,7 +476,9 @@ export function CaptureView() {
       setSel(null);
       setPhase("hover");
       setCursor("crosshair");
-      if (info && mouse) setHover(findRect(info.monitor, mouse.x, mouse.y));
+      const p = pointer.current;
+      setMouse(p);
+      if (info && p) setHover(findRect(info.monitor, p.x, p.y));
     } else {
       finish();
     }
@@ -484,6 +519,7 @@ export function CaptureView() {
           onContextMenu={onContext}
           onMouseLeave={() => {
             if (phase === "hover") {
+              pointer.current = null;
               setMouse(null);
               setHover(null);
             }
@@ -574,8 +610,8 @@ function Magnifier({
     const c = ref.current;
     if (!c || !bg) return;
     const s = Math.round(SIZE * dpr);
-    c.width = s;
-    c.height = s;
+    if (c.width !== s) c.width = s;
+    if (c.height !== s) c.height = s;
     const ctx = c.getContext("2d")!;
     ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = "#000";
