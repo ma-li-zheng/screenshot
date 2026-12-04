@@ -440,7 +440,6 @@ pub struct RecordHandle {
     path: PathBuf,
     has_sys: bool,
     has_mic: bool,
-    background: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -549,7 +548,6 @@ pub fn start(
         path,
         has_sys: cfg.has_sys,
         has_mic: cfg.has_mic,
-        background,
     });
     crate::tray::refresh(app);
     Ok(())
@@ -676,7 +674,7 @@ fn stop(app: &AppHandle, cancel: bool) -> anyhow::Result<()> {
     close_controls(app);
     crate::tray::refresh(app);
     saved?;
-    if !cancel && !h.background {
+    if !cancel {
         if let Err(e) = crate::windows_mgr::open_recording_window(app, &h.path) {
             eprintln!("[record] open result failed: {e:?}");
         }
