@@ -700,6 +700,9 @@ Section Install
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
+  ; 清理旧版本内置的 DirectML 运行库。
+  Delete "$INSTDIR\DirectML.dll"
+
   ; Copy resources
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"

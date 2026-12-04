@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindowBuilder,
 };
 use tokio::sync::oneshot;
 
@@ -21,20 +22,16 @@ pub struct WinRect {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorInfo {
-    pub index: usize,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub scale: f64,
     /// shot:// 协议里的原始 RGBA 数据
     pub key: String,
     /// 窗口矩形，相对本显示器左上角的物理像素
     pub windows: Vec<WinRect>,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CaptureSession {
     pub id: u64,
     pub monitors: Vec<MonitorInfo>,
@@ -44,6 +41,28 @@ pub struct CaptureSession {
     pub cursor: (i32, i32),
     /// shot（截图）| record（选择录屏区域）| cli（命令行截图）
     pub mode: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureView {
+    session: u64,
+    mode: String,
+    monitor: MonitorInfo,
+    focus: bool,
+    cursor: Option<(i32, i32)>,
+}
+
+impl CaptureSession {
+    pub fn for_overlay(&self, index: usize) -> Option<CaptureView> {
+        Some(CaptureView {
+            session: self.id,
+            mode: self.mode.clone(),
+            monitor: self.monitors.get(index)?.clone(),
+            focus: self.focus == index,
+            cursor: (self.focus == index).then_some(self.cursor),
+        })
+    }
 }
 
 pub struct ActiveCapture {
@@ -141,7 +160,6 @@ fn start_inner(
     let mut cursor = (0, 0);
     for (i, m) in monitors.iter().enumerate() {
         let (x, y) = (m.x()?, m.y()?);
-        let scale = m.scale_factor()? as f64;
         let img = m.capture_image()?;
         // 截图尺寸以实际图像为准
         let (w, h) = (img.width(), img.height());
@@ -178,48 +196,48 @@ fn start_inner(
             })
             .collect();
         infos.push(MonitorInfo {
-            index: i,
             x,
             y,
             width: w,
             height: h,
-            scale,
             key,
             windows,
         });
         geos.push(Geo { x, y, w, h });
     }
 
-    let session = CaptureSession {
-        id,
-        monitors: infos,
-        focus,
-        cursor,
-        mode: mode.to_string(),
-    };
-    {
-        let mut active = st.capture.lock().unwrap();
-        if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
-            return Ok(());
-        }
-        for (key, pixels) in screenshots {
-            st.put_blob(key, "application/octet-stream", pixels);
-        }
-        *active = Some(ActiveCapture {
-            view: session.clone(),
-            ending: false,
-            cli_reply: reply.take(),
-        });
-    }
+    // 新遮罩查询会话前，先完成窗口的位置和尺寸设置。
     ensure_overlays(app, &geos)?;
-    if st.capture.lock().unwrap().as_ref().is_some_and(|s| s.view.id == id && !s.ending) {
-        app.emit("capture:begin", &session)?;
+    let mut active = st.capture.lock().unwrap();
+    if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+        return Ok(());
+    }
+    for (key, pixels) in screenshots {
+        st.put_blob(key, "application/octet-stream", pixels);
+    }
+    let capture = active.insert(ActiveCapture {
+        view: CaptureSession {
+            id,
+            monitors: infos,
+            focus,
+            cursor,
+            mode: mode.to_string(),
+        },
+        ending: false,
+        cli_reply: reply.take(),
+    });
+    for (index, _) in geos.iter().enumerate() {
+        if let Some(view) = capture.view.for_overlay(index) {
+            app.emit_to(EventTarget::webview_window(overlay_label(index)), "capture:begin", view)?;
+        }
     }
     Ok(())
 }
 
 /// 每个显示器一个遮罩窗口，创建后常驻隐藏，下次截图直接复用
 fn ensure_overlays(app: &AppHandle, geos: &[Geo]) -> anyhow::Result<()> {
+    let st = app.state::<AppState>();
+    let _guard = st.capture_overlays.lock().unwrap();
     for (i, g) in geos.iter().enumerate() {
         let label = overlay_label(i);
         let win = match app.get_webview_window(&label) {
@@ -295,10 +313,10 @@ fn finish(app: &AppHandle, expected_id: Option<u64>, reply: CaptureReply) -> boo
     for (label, w) in app.webview_windows() {
         if label.starts_with("overlay-") {
             let _ = w.hide();
+            let _ = app.emit_to(EventTarget::webview_window(label), "capture:end", id);
         }
     }
     st.remove_blobs_with_prefix(&format!("cap/{id}/"));
-    let _ = app.emit("capture:end", ());
     st.capture.lock().unwrap().take();
     if let Some(sender) = sender {
         let _ = sender.send(reply);

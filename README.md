@@ -1,6 +1,6 @@
 # Screenshot 截图工具
 
-Windows 桌面截图软件：快捷键截图、批注、钉在屏幕、离线文字识别（PaddleOCR）、翻译、长截图、录屏。
+Windows x64 桌面截图软件：快捷键截图、批注、钉在屏幕、离线文字识别（PaddleOCR）、翻译、长截图、录屏。
 
 ## 使用
 
@@ -97,8 +97,10 @@ src-tauri/src/       Rust 后端
   translate.rs       腾讯云 / 百度 / Azure / OpenAI 兼容接口翻译
 src-tauri/resources/
   ocr/               PP-OCRv5 mobile 模型（det.onnx / rec.onnx / dict.txt）
-  runtime/           随安装包分发的 VC++ 运行库、DirectML.dll
+  runtime/           随安装包分发的 CPU 版 ONNX Runtime 和 VC++ 运行库
 scripts/             测试辅助脚本（截屏、模拟键鼠）
 ```
 
 模型来源：PaddlePaddle 官方 Hugging Face 仓库 `PaddlePaddle/PP-OCRv5_mobile_det_onnx`、`PaddlePaddle/PP-OCRv5_mobile_rec_onnx`（Apache-2.0）。
+
+OCR 运行库来自 [Microsoft.ML.OnnxRuntime 1.31.0](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.31.0) 的 `runtimes/win-x64/native/onnxruntime.dll`，首次识别时加载。对应的许可证和第三方声明同运行库一起分发。

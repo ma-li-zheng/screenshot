@@ -54,8 +54,8 @@ const DET_OVERLAP: u32 = 96;
 const REC_H: u32 = 48;
 
 impl Engine {
-    pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let env = crate::onnx::env()?;
+    pub fn load(dir: &Path, runtime_dir: &Path) -> anyhow::Result<Self> {
+        let env = crate::onnx::env(runtime_dir)?;
         let det = session(&env, &dir.join("det.onnx"))?;
         let rec = session(&env, &dir.join("rec.onnx"))?;
         let dict = std::fs::read_to_string(dir.join("dict.txt")).context("读取字典失败")?;
@@ -348,7 +348,7 @@ mod tests {
     #[ignore]
     fn recognizes_sample() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut engine = Engine::load(&root.join("resources/ocr")).unwrap();
+        let mut engine = Engine::load(&root.join("resources/ocr"), &root.join("resources/runtime")).unwrap();
         let img = image::open(root.join("tests_ocr_sample.png")).unwrap().to_rgb8();
         let t = std::time::Instant::now();
         let lines = engine.run(&img).unwrap();

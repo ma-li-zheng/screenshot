@@ -6,7 +6,7 @@ use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::capture::{CaptureSession, MonitorInfo};
+use crate::capture::CaptureView;
 use crate::cli::CaptureReply;
 use crate::ocr::OcrLine;
 use crate::settings::{self, Settings, Usage};
@@ -21,35 +21,14 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 // ---------------- 截图 ----------------
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CaptureView {
-    session: u64,
-    mode: String,
-    monitor: MonitorInfo,
-    focus: bool,
-    cursor: Option<(i32, i32)>,
-}
-
-pub fn capture_view(s: &CaptureSession, label: &str) -> Option<CaptureView> {
-    let idx: usize = label.strip_prefix("overlay-")?.parse().ok()?;
-    let m = s.monitors.get(idx)?.clone();
-    Some(CaptureView {
-        session: s.id,
-        mode: s.mode.clone(),
-        monitor: m,
-        focus: s.focus == idx,
-        cursor: (s.focus == idx).then_some(s.cursor),
-    })
-}
-
 #[tauri::command]
 pub fn capture_info(app: AppHandle, window: WebviewWindow) -> Option<CaptureView> {
+    let idx = window.label().strip_prefix("overlay-")?.parse().ok()?;
     let st = app.state::<AppState>();
     let s = st.capture.lock().unwrap();
     s.as_ref()
         .filter(|s| !s.ending)
-        .and_then(|s| capture_view(&s.view, window.label()))
+        .and_then(|s| s.view.for_overlay(idx))
 }
 
 #[tauri::command]
@@ -203,8 +182,8 @@ pub async fn ocr_image(app: AppHandle, key: String) -> CmdResult<Vec<OcrLine>> {
         let img = image::load_from_memory(&blob.data)?.to_rgb8();
         let mut guard = st.ocr.lock().unwrap();
         if guard.is_none() {
-            let dir = app.path().resource_dir()?.join("ocr");
-            *guard = Some(crate::ocr::Engine::load(&dir)?);
+            let resources = app.path().resource_dir()?;
+            *guard = Some(crate::ocr::Engine::load(&resources.join("ocr"), &resources)?);
         }
         guard.as_mut().unwrap().run(&img)
     })

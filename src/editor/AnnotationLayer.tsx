@@ -1,7 +1,7 @@
 import type Konva from "konva";
 import { forwardRef, memo } from "react";
-import { Arrow, Circle, Ellipse, Group, Layer, Line, Rect, Shape as KShape, Text } from "react-konva";
 import { effectCanvas } from "./effects";
+import { Arrow, Circle, Ellipse, Group, Layer, Line, Rect, Shape as KShape, Text } from "./konva";
 import { useEditor } from "./store";
 import type { Rect as R, Shape } from "./types";
 import { FONT_FAMILY } from "./types";

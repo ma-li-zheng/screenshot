@@ -50,6 +50,30 @@ html[data-view="record-frame"] body {
   left: 0;
   top: 0;
 }
+.capture-mask {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.capture-shade,
+.capture-outline,
+.capture-handle {
+  position: absolute;
+}
+.capture-shade {
+  background: rgba(0, 0, 0, 0.45);
+}
+.capture-outline {
+  outline: solid #1677ff;
+  outline-offset: -1px;
+}
+.capture-handle {
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  background: #fff;
+  border: 1px solid #1677ff;
+}
 .size-label {
   position: absolute;
   padding: 2px 8px;

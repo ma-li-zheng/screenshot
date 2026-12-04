@@ -1,14 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type Konva from "konva";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { Layer, Rect as KRect, Stage } from "react-konva";
 import { FileImage, X } from "lucide-react";
 import { AnnotationLayer } from "../editor/AnnotationLayer";
 import { beginDraw, editorKey, endDraw, moveDraw } from "../editor/drawing";
 import { clearEffects } from "../editor/effects";
 import { exportPng } from "../editor/exportImage";
+import { Stage } from "../editor/konva";
 import { useEditor } from "../editor/store";
 import { TextEditor } from "../editor/TextEditor";
 import { Toolbar, type ToolbarAction } from "../editor/Toolbar";
@@ -23,12 +22,10 @@ interface R4 {
   h: number;
 }
 interface MonitorInfo {
-  index: number;
   x: number;
   y: number;
   width: number;
   height: number;
-  scale: number;
   key: string;
   windows: { rect: R4; children: R4[] }[];
 }
@@ -40,14 +37,6 @@ interface CaptureInfo {
   /** shot：截图；record：选择录屏区域；cli：命令行截图 */
   mode: string;
 }
-interface Session {
-  id: number;
-  monitors: MonitorInfo[];
-  focus: number;
-  cursor: [number, number];
-  mode: string;
-}
-
 type Phase = "idle" | "hover" | "pressing" | "selecting" | "selected";
 type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 type Op =
@@ -236,26 +225,29 @@ export function CaptureView() {
   );
 
   useEffect(() => {
-    const un1 = listen<Session>("capture:begin", (e) => {
-      const idx = Number(win.label.replace("overlay-", ""));
-      const s = e.payload;
-      const m = s.monitors[idx];
-      if (!m) return;
-      begin({ session: s.id, monitor: m, focus: s.focus === idx, cursor: s.focus === idx ? s.cursor : null, mode: s.mode });
-    });
-    const un2 = listen("capture:end", () => {
+    let mounted = true;
+    const unEnd = win.listen<number>("capture:end", ({ payload: id }) => {
+      if (id < session.current) return;
+      session.current = id;
       clearBackground();
       resetLocal();
       setInfo(null);
     });
+    const unBegin = unEnd.then(() => win.listen<CaptureInfo>("capture:begin", ({ payload }) => begin(payload)));
     // 窗口刚创建时可能错过事件，主动查询一次
-    invoke<CaptureInfo | null>("capture_info").then((v) => v && begin(v));
+    unBegin
+      .then(() => mounted ? invoke<CaptureInfo | null>("capture_info") : null)
+      .then((v) => {
+        if (mounted && v) return begin(v);
+      })
+      .catch(console.error);
     const onResize = () => setSize({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener("resize", onResize);
     return () => {
+      mounted = false;
       clearBackground();
-      un1.then((f) => f());
-      un2.then((f) => f());
+      unEnd.then((f) => f()).catch(console.error);
+      unBegin.then((f) => f()).catch(console.error);
       window.removeEventListener("resize", onResize);
     };
   }, [begin, clearBackground, resetLocal]);
@@ -533,28 +525,26 @@ export function CaptureView() {
             }
           }}
         >
-          <MemoAnno ref={layerRef} bg={bgRef.current} dpr={dpr} clip={sel} />
-          <Layer listening={false}>
-            {maskRects(hole, W, H).map((r, i) => (
-              <KRect key={i} x={r.x} y={r.y} width={r.w} height={r.h} fill="rgba(0,0,0,0.45)" />
-            ))}
-            {hole && (
-              <KRect
-                x={hole.x}
-                y={hole.y}
-                width={hole.w}
-                height={hole.h}
-                stroke="#1677FF"
-                strokeWidth={phase === "hover" ? 3 : 1.5}
-              />
-            )}
-            {phase === "selected" &&
-              sel &&
-              handlesOf(sel).map(([hd, hx, hy]) => (
-                <KRect key={hd} x={hx - 3.5} y={hy - 3.5} width={7} height={7} fill="#fff" stroke="#1677FF" strokeWidth={1.5} />
-              ))}
-          </Layer>
+          {phase === "selected" && info.mode !== "record" && (
+            <MemoAnno ref={layerRef} bg={bgRef.current} dpr={dpr} clip={sel} />
+          )}
         </Stage>
+      )}
+      {info && (
+        <div className="capture-mask" aria-hidden="true">
+          {maskRects(hole, W, H).map(({ x, y, w, h }, i) => (
+            <div key={i} className="capture-shade" style={{ left: x, top: y, width: w, height: h }} />
+          ))}
+          {hole && (
+            <div
+              className="capture-outline"
+              style={{ left: hole.x, top: hole.y, width: hole.w, height: hole.h, outlineWidth: phase === "hover" ? 3 : 1.5 }}
+            />
+          )}
+          {phase === "selected" && sel && handlesOf(sel).map(([hd, x, y]) => (
+            <div key={hd} className="capture-handle" style={{ left: x, top: y }} />
+          ))}
+        </div>
       )}
       {sel && (phase === "selecting" || phase === "selected") && (
         <div className="size-label" style={{ left: sel.x, top: sel.y >= 26 ? sel.y - 26 : sel.y + 4 }}>
@@ -632,14 +622,14 @@ function Magnifier({
     const cell = s / N;
     ctx.strokeStyle = "rgba(255,255,255,0.12)";
     ctx.lineWidth = 1;
+    ctx.beginPath();
     for (let k = 1; k < N; k++) {
-      ctx.beginPath();
       ctx.moveTo(k * cell, 0);
       ctx.lineTo(k * cell, s);
       ctx.moveTo(0, k * cell);
       ctx.lineTo(s, k * cell);
-      ctx.stroke();
     }
+    ctx.stroke();
     ctx.fillStyle = "rgba(22,119,255,0.35)";
     const mid = (N >> 1) * cell;
     ctx.fillRect(mid, 0, cell, mid);
