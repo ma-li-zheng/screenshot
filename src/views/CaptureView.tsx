@@ -4,7 +4,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type Konva from "konva";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Layer, Rect as KRect, Stage } from "react-konva";
-import { X } from "lucide-react";
+import { FileImage, X } from "lucide-react";
 import { AnnotationLayer } from "../editor/AnnotationLayer";
 import { beginDraw, editorKey, endDraw, moveDraw } from "../editor/drawing";
 import { clearEffects } from "../editor/effects";
@@ -279,8 +279,15 @@ export function CaptureView() {
         await invoke("scroll_start", { x: sx, y: sy, w: Math.round(sel.w * dpr), h: Math.round(sel.h * dpr) });
         return;
       }
-      if (a === "record") {
-        await invoke("record_start", { x: sx, y: sy, w: Math.round(sel.w * dpr), h: Math.round(sel.h * dpr) });
+      if (a === "record" || a === "gif") {
+        await invoke("record_start", {
+          x: sx,
+          y: sy,
+          w: Math.round(sel.w * dpr),
+          h: Math.round(sel.h * dpr),
+          format: a === "gif" ? "gif" : "mp4",
+          session: info.session,
+        });
         return;
       }
       const action: OutputAction = info.mode === "cli" ? "cli" : a === "done" ? "copy" : (a as OutputAction);
@@ -312,6 +319,7 @@ export function CaptureView() {
         return finish();
       }
       if (phase === "selected") {
+        if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
         if (info.mode === "record") {
           if (e.key === "Enter") act("record");
           return;
@@ -562,9 +570,13 @@ export function CaptureView() {
                 <button title="退出 (Esc)" className="danger" onClick={() => act("cancel")}>
                   <X size={18} />
                 </button>
-                <button title="开始录制 (Enter)" className="primary rec" onClick={() => act("record")}>
+                <button onClick={() => act("gif")}>
+                  <FileImage size={18} />
+                  <span>录制 GIF</span>
+                </button>
+                <button title="录制 MP4 (Enter)" className="primary rec" onClick={() => act("record")}>
                   <span className="rec-dot" />
-                  <span>开始录制</span>
+                  <span>录制 MP4</span>
                 </button>
               </div>
             </div>

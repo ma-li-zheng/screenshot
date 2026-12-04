@@ -23,6 +23,7 @@ serde_json = "1"
 anyhow = "1"
 xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+gif = "0.14"
 imageproc = { version = "0.27", default-features = false }
 arboard = "3"
 ort = "=2.0.0-rc.15"

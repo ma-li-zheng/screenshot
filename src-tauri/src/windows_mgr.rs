@@ -118,8 +118,8 @@ pub fn open_image_window(app: &AppHandle, png: Vec<u8>, mode: &str) -> anyhow::R
     Ok(())
 }
 
-/// 录屏结果窗口：预览、复制文件、打开文件夹、另存为、转 GIF
-pub fn open_video_window(app: &AppHandle, path: &std::path::Path) -> anyhow::Result<()> {
+/// 录屏结果窗口，用于预览和操作保存的文件。
+pub fn open_recording_window(app: &AppHandle, path: &std::path::Path) -> anyhow::Result<()> {
     let st = app.state::<AppState>();
     let id = st.next_id();
     st.files.lock().unwrap().insert(id.to_string(), path.to_path_buf());
@@ -128,8 +128,9 @@ pub fn open_video_window(app: &AppHandle, path: &std::path::Path) -> anyhow::Res
     let mon = xcap::Monitor::from_point(cx, cy)?;
     let scale = mon.scale_factor()? as f64;
     let (lw, lh) = (880.0, 640.0);
+    let title = if path.extension().is_some_and(|ext| ext == "gif") { "GIF 录制完成" } else { "录屏完成" };
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("index.html#video={id}").into()))
-        .title("录屏完成")
+        .title(title)
         .inner_size(lw, lh)
         .min_inner_size(520.0, 400.0)
         .visible(false)

@@ -112,11 +112,17 @@ export function VideoView({ id }: { id: string }) {
   };
 
   if (!info) return <div className="video-root">{msg && <div className="video-msg bad">{msg.text}</div>}</div>;
+  const isGif = info.name.toLowerCase().endsWith(".gif");
+  const previewUrl = shotUrl(`file/${id}`);
   const duration = videoRef.current?.duration ?? 0;
   return (
     <div className="video-root">
       <div className="video-player">
-        <video ref={videoRef} src={shotUrl(`file/${id}`)} crossOrigin="anonymous" controls autoPlay muted />
+        {isGif ? (
+          <img src={previewUrl} alt="录制的 GIF 动图" onError={() => say("GIF 预览加载失败", false)} />
+        ) : (
+          <video ref={videoRef} src={previewUrl} crossOrigin="anonymous" controls autoPlay muted />
+        )}
       </div>
       <div className="video-bar">
         <div className="video-file" title={info.path}>
@@ -126,7 +132,7 @@ export function VideoView({ id }: { id: string }) {
           </div>
         </div>
         <button onClick={() => run(() => invoke("file_copy", { id }), "已复制，可直接粘贴到聊天窗口或文件夹")}>
-          <Copy size={15} /> 复制文件
+          <Copy size={15} /> {isGif ? "复制 GIF" : "复制文件"}
         </button>
         <button onClick={() => run(() => invoke("file_reveal", { id }))}>
           <FolderOpen size={15} /> 打开文件夹
@@ -135,31 +141,33 @@ export function VideoView({ id }: { id: string }) {
           <Save size={15} /> 另存为
         </button>
       </div>
-      <div className="video-gif">
-        <FileImage size={16} />
-        <span>转为 GIF</span>
-        <select value={gifWidth} onChange={(e) => setGifWidth(Number(e.target.value))} disabled={progress !== null}>
-          <option value={480}>宽 480</option>
-          <option value={640}>宽 640</option>
-          <option value={960}>宽 960</option>
-          <option value={99999}>原始尺寸</option>
-        </select>
-        <span className="muted">每秒 10 帧{duration > 30 ? "，视频较长，生成的 GIF 会很大" : ""}</span>
-        <span className="grow" />
-        {progress !== null ? (
-          <>
-            <div className="usage-bar">
-              <div style={{ width: `${Math.round(progress * 100)}%` }} />
-            </div>
-            <span className="muted">{Math.round(progress * 100)}%</span>
-            <button onClick={() => (cancelRef.current = true)}>取消</button>
-          </>
-        ) : (
-          <button className="primary" onClick={makeGif}>
-            生成 GIF
-          </button>
-        )}
-      </div>
+      {!isGif && (
+        <div className="video-gif">
+          <FileImage size={16} />
+          <span>转为 GIF</span>
+          <select value={gifWidth} onChange={(e) => setGifWidth(Number(e.target.value))} disabled={progress !== null}>
+            <option value={480}>宽 480</option>
+            <option value={640}>宽 640</option>
+            <option value={960}>宽 960</option>
+            <option value={99999}>原始尺寸</option>
+          </select>
+          <span className="muted">每秒 10 帧{duration > 30 ? "，视频较长，生成的 GIF 会很大" : ""}</span>
+          <span className="grow" />
+          {progress !== null ? (
+            <>
+              <div className="usage-bar">
+                <div style={{ width: `${Math.round(progress * 100)}%` }} />
+              </div>
+              <span className="muted">{Math.round(progress * 100)}%</span>
+              <button onClick={() => (cancelRef.current = true)}>取消</button>
+            </>
+          ) : (
+            <button className="primary" onClick={makeGif}>
+              生成 GIF
+            </button>
+          )}
+        </div>
+      )}
       {gif && (
         <div className="video-gif done">
           <span className="ok">✓ {gif.name}（{sizeText(gif.size)}）</span>

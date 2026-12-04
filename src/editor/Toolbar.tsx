@@ -3,6 +3,7 @@ import {
   Circle,
   Download,
   Droplet,
+  FileImage,
   Grid3x3,
   Highlighter,
   Minus,
@@ -23,7 +24,7 @@ import { useEditor } from "./store";
 import type { Tool } from "./types";
 import { COLORS, SIZES } from "./types";
 
-export type ToolbarAction = "undo" | "redo" | "long" | "record" | "ocr" | "pin" | "save" | "cancel" | "done";
+export type ToolbarAction = "undo" | "redo" | "long" | "record" | "gif" | "ocr" | "pin" | "save" | "cancel" | "done";
 
 const TOOLS: { tool: Tool; icon: ReactNode; tip: string }[] = [
   { tool: "rect", icon: <Square size={18} />, tip: "矩形" },
@@ -81,6 +82,9 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
           </button>
           <button title="录屏" onClick={() => onAction("record")}>
             <Video size={18} />
+          </button>
+          <button title="录制 GIF" aria-label="录制 GIF" onClick={() => onAction("gif")}>
+            <FileImage size={18} />
           </button>
         </>
       )}

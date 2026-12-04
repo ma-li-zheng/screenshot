@@ -60,7 +60,8 @@ pub fn is_active(app: &AppHandle) -> bool {
     let st = app.state::<AppState>();
     let active = st.capture.lock().unwrap().is_some()
         || st.scroll.lock().unwrap().is_some()
-        || st.record.lock().unwrap().is_some();
+        || st.record.lock().unwrap().is_some()
+        || st.record_transition.try_lock().is_err();
     active
 }
 

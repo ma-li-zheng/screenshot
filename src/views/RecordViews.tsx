@@ -9,6 +9,7 @@ export function RecordFrame() {
 
 interface Status {
   recording: boolean;
+  format: "mp4" | "gif" | null;
   paused: boolean;
   seconds: number;
   hasSys: boolean;
@@ -36,7 +37,7 @@ export function RecordCtrl() {
     let alive = true;
     const tick = async () => {
       const s = await invoke<Status>("record_status");
-      if (alive && s) setSt(s);
+      if (alive && s?.recording) setSt(s);
     };
     tick();
     const id = setInterval(tick, 250);
@@ -47,12 +48,16 @@ export function RecordCtrl() {
   }, []);
 
   if (!st) return <div className="record-ctrl" />;
+  const isGif = st.format === "gif";
   const stop = () => {
     setStopping(true);
     invoke("record_stop", { cancel: false });
   };
   const cancel = () => {
-    if (confirm("放弃这段录制？视频不会保存。")) invoke("record_stop", { cancel: true });
+    if (confirm(isGif ? "放弃这段 GIF 录制？" : "放弃这段录制？")) {
+      setStopping(true);
+      invoke("record_stop", { cancel: true });
+    }
   };
   const toggleMute = (source: "sys" | "mic", mute: boolean) => {
     invoke("record_mute", { source, mute });
@@ -63,7 +68,7 @@ export function RecordCtrl() {
     <div className="record-ctrl">
       <div className="rc-time" data-tauri-drag-region title="按住拖动">
         <span className={`rc-dot ${st.paused ? "paused" : ""}`} data-tauri-drag-region />
-        <span data-tauri-drag-region>{stopping ? "正在保存…" : fmt(st.seconds)}</span>
+        <span data-tauri-drag-region>{stopping ? "正在结束…" : `${isGif ? "GIF " : ""}${fmt(st.seconds)}`}</span>
       </div>
       <button
         title={st.paused ? "继续" : "暂停"}

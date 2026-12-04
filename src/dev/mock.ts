@@ -47,7 +47,7 @@ const responses: Record<string, unknown> = {
   },
   get_settings: { settings, month: "2026-11" },
   get_secret: {},
-  record_status: { recording: true, paused: false, seconds: 83.4, hasSys: true, hasMic: true, muteSys: false, muteMic: true, error: null },
+  record_status: { recording: true, format: "mp4", paused: false, seconds: 83.4, hasSys: true, hasMic: true, muteSys: false, muteMic: true, error: null },
   file_info: { id: "1", path: "C:\Users\me\Pictures\Screenshot\Recording_20261102_150102.mp4", name: "Recording_20261102_150102.mp4", size: 3456789 },
 };
 

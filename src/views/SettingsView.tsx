@@ -246,7 +246,7 @@ export function SettingsView() {
         </label>
       </div>
       <div className="hint" id="record-background-hint">
-        隐藏录制边框和控制条。用录屏快捷键或托盘菜单停止，MP4 直接存入保存目录。
+        后台录制适用于 MP4。录制时隐藏边框和控制条，用录屏快捷键或托盘菜单停止。
       </div>
 
       <h2>启动</h2>

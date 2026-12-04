@@ -1,5 +1,5 @@
 //! 录屏：Windows Graphics Capture 采集选区画面，WASAPI 采集系统声音和麦克风，
-//! Media Foundation 硬件编码为 H.264 + AAC 的 MP4。
+//! 支持使用 Media Foundation 编码 MP4，也可以直接生成 GIF。
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
@@ -23,6 +23,8 @@ use windows_capture::settings::{
 };
 
 use crate::capture;
+use crate::cli::CaptureReply;
+use crate::record_gif::{self, GifRecording};
 use crate::state::AppState;
 use crate::win32::{self, Rect};
 
@@ -30,6 +32,23 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 /// 100 纳秒为单位的时钟
 const TICKS: i64 = 10_000_000;
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordFormat {
+    #[default]
+    Mp4,
+    Gif,
+}
+
+enum RecordingEncoder {
+    Mp4(VideoEncoder),
+    Gif(GifRecording),
+}
+
+fn centiseconds(ticks: i64) -> u64 {
+    ((ticks + TICKS / 200) / (TICKS / 100)) as u64
+}
 
 /// 录制用的时钟：扣除暂停时间
 struct Clock {
@@ -55,19 +74,20 @@ struct Shared {
     mute_sys: AtomicBool,
     mute_mic: AtomicBool,
     clock: Mutex<Clock>,
-    encoder: Mutex<Option<VideoEncoder>>,
+    encoder: Mutex<Option<RecordingEncoder>>,
+    format: RecordFormat,
     /// 最近一帧（BGRA，自下而上），画面静止时重复发送
     last_frame: Mutex<Option<Arc<Vec<u8>>>>,
     last_ts: Mutex<i64>,
     frame_interval: i64,
-    /// 选区（相对显示器的物理像素），宽高为偶数
+    /// 选区（相对显示器的物理像素）
     region: (u32, u32, u32, u32),
     error: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn send_frame(&self, buf: &[u8], ts: i64) {
-        if let Some(enc) = self.encoder.lock().unwrap().as_mut() {
+        if let Some(RecordingEncoder::Mp4(enc)) = self.encoder.lock().unwrap().as_mut() {
             if let Err(e) = enc.send_frame_buffer(buf, ts) {
                 self.error.lock().unwrap().get_or_insert_with(|| format!("视频编码失败：{e}"));
             }
@@ -126,6 +146,16 @@ impl GraphicsCaptureApiHandler for Recorder {
         }
         let buffer = frame.buffer_crop(x, y, x + w, y + h)?;
         let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
+        if sh.format == RecordFormat::Gif {
+            if let Some(RecordingEncoder::Gif(enc)) = sh.encoder.lock().unwrap().as_mut() {
+                if let Err(e) = enc.add_frame(pixels, w, h, centiseconds(ts)) {
+                    sh.error.lock().unwrap().get_or_insert_with(|| format!("GIF 编码失败：{e:#}"));
+                    control.stop();
+                }
+            }
+            *sh.last_ts.lock().unwrap() = ts;
+            return Ok(());
+        }
         // 编码器要求自下而上的行顺序
         let row = (w * 4) as usize;
         let mut flipped = vec![0u8; row * h as usize];
@@ -232,7 +262,7 @@ fn spawn_mixer(shared: Arc<Shared>, sys: Option<AudioBuf>, mic: Option<AudioBuf>
                 let s = ((a[i] + b[i]).clamp(-1.0, 1.0) * 32767.0) as i16;
                 pcm.extend_from_slice(&s.to_le_bytes());
             }
-            if let Some(enc) = shared.encoder.lock().unwrap().as_mut() {
+            if let Some(RecordingEncoder::Mp4(enc)) = shared.encoder.lock().unwrap().as_mut() {
                 let _ = enc.send_audio_buffer(&pcm, 0);
             }
             sent = target;
@@ -250,13 +280,14 @@ fn hmonitor_at(x: i32, y: i32) -> *mut std::ffi::c_void {
 struct PipelineConfig {
     /// 选区中心（屏幕物理坐标），用来确定显示器
     center: (i32, i32),
-    /// 选区（相对显示器），宽高为偶数
+    /// 选区（相对显示器的物理像素）
     region: (u32, u32, u32, u32),
     fps: u32,
     bitrate: u32,
     cursor: bool,
     has_sys: bool,
     has_mic: bool,
+    format: RecordFormat,
     path: PathBuf,
 }
 
@@ -270,20 +301,25 @@ struct Pipeline {
 impl Pipeline {
     fn start(cfg: &PipelineConfig) -> anyhow::Result<Self> {
         let (_, _, rw, rh) = cfg.region;
-        let encoder = VideoEncoder::new(
-            VideoSettingsBuilder::new(rw, rh)
-                .sub_type(VideoSettingsSubType::H264)
-                .frame_rate(cfg.fps)
-                .bitrate(cfg.bitrate),
-            AudioSettingsBuilder::default()
-                .sample_rate(SAMPLE_RATE)
-                .channel_count(CHANNELS as u32)
-                .bit_per_sample(16)
-                .disabled(!(cfg.has_sys || cfg.has_mic)),
-            ContainerSettingsBuilder::default(),
-            &cfg.path,
-        )
-        .map_err(|e| anyhow!("无法创建视频文件：{e}"))?;
+        let encoder = match cfg.format {
+            RecordFormat::Gif => RecordingEncoder::Gif(GifRecording::new(&cfg.path, rw, rh)?),
+            RecordFormat::Mp4 => RecordingEncoder::Mp4(
+                VideoEncoder::new(
+                    VideoSettingsBuilder::new(rw, rh)
+                        .sub_type(VideoSettingsSubType::H264)
+                        .frame_rate(cfg.fps)
+                        .bitrate(cfg.bitrate),
+                    AudioSettingsBuilder::default()
+                        .sample_rate(SAMPLE_RATE)
+                        .channel_count(CHANNELS as u32)
+                        .bit_per_sample(16)
+                        .disabled(!(cfg.has_sys || cfg.has_mic)),
+                    ContainerSettingsBuilder::default(),
+                    &cfg.path,
+                )
+                .map_err(|e| anyhow!("无法创建视频文件：{e}"))?,
+            ),
+        };
 
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -296,6 +332,7 @@ impl Pipeline {
                 paused_at: None,
             }),
             encoder: Mutex::new(Some(encoder)),
+            format: cfg.format,
             last_frame: Mutex::new(None),
             last_ts: Mutex::new(0),
             frame_interval: TICKS / cfg.fps as i64,
@@ -330,8 +367,8 @@ impl Pipeline {
         };
 
         let mut threads = Vec::new();
-        // 画面静止时没有新帧，定时重复上一帧
-        {
+        // 视频在静止时定时重复上一帧。GIF 用帧延时保持静止画面。
+        if cfg.format == RecordFormat::Mp4 {
             let sh = shared.clone();
             threads.push(std::thread::spawn(move || {
                 while !sh.stop.load(Ordering::Relaxed) {
@@ -368,8 +405,9 @@ impl Pipeline {
     }
 
     /// 停止采集并写完文件
-    fn finish(mut self) -> anyhow::Result<()> {
+    fn finish(mut self, path: &std::path::Path, cancel: bool) -> anyhow::Result<()> {
         self.shared.stop.store(true, Ordering::Relaxed);
+        let end_cs = centiseconds(self.shared.clock.lock().unwrap().ticks());
         if let Some(c) = self.control.take() {
             let _ = c.stop();
         }
@@ -377,8 +415,21 @@ impl Pipeline {
             let _ = t.join();
         }
         let encoder = self.shared.encoder.lock().unwrap().take();
-        if let Some(enc) = encoder {
-            enc.finish().map_err(|e| anyhow!("视频保存失败：{e}"))?;
+        match encoder {
+            Some(RecordingEncoder::Mp4(enc)) => {
+                let result = enc.finish().map_err(|e| anyhow!("视频保存失败：{e}"));
+                if cancel {
+                    let _ = std::fs::remove_file(path);
+                }
+                result?;
+            }
+            Some(RecordingEncoder::Gif(enc)) if !cancel => {
+                if let Some(error) = self.shared.error.lock().unwrap().take() {
+                    return Err(anyhow!(error));
+                }
+                enc.finish(path, end_cs).context("GIF 保存失败")?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -396,6 +447,7 @@ pub struct RecordHandle {
 #[serde(rename_all = "camelCase")]
 pub struct RecordStatus {
     recording: bool,
+    format: Option<RecordFormat>,
     paused: bool,
     seconds: f64,
     has_sys: bool,
@@ -410,40 +462,71 @@ pub fn is_recording(app: &AppHandle) -> bool {
 }
 
 /// 开始录制。rect 为屏幕物理坐标
-pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<()> {
-    if is_recording(app) || !capture::end(app) {
+pub fn start(
+    app: &AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    format: RecordFormat,
+    session: Option<u64>,
+) -> anyhow::Result<()> {
+    let st = app.state::<AppState>();
+    let Ok(_transition) = st.record_transition.try_lock() else {
+        return Ok(());
+    };
+    if is_recording(app) {
         return Ok(());
     }
-    let s = app.state::<AppState>().settings.lock().unwrap().clone();
+    let ended = match session {
+        Some(id) => capture::end_session(app, id, CaptureReply::Cancelled),
+        None => capture::end(app),
+    };
+    if !ended {
+        return Ok(());
+    }
+    let s = st.settings.lock().unwrap().clone();
+    let is_video = format == RecordFormat::Mp4;
+    let background = is_video && s.record_background;
 
     let mon = xcap::Monitor::from_point(x + w as i32 / 2, y + h as i32 / 2)?;
     let (mx, my, mw, mh) = (mon.x()?, mon.y()?, mon.width()?, mon.height()?);
-    let rx = (x - mx).clamp(0, mw as i32 - 2) as u32;
-    let ry = (y - my).clamp(0, mh as i32 - 2) as u32;
-    // H.264 要求宽高为偶数
-    let rw = (w.min(mw - rx) & !1).max(2);
-    let rh = (h.min(mh - ry) & !1).max(2);
+    let min_size = if is_video { 2 } else { 1 };
+    let rx = (x - mx).clamp(0, (mw as i32 - min_size).max(0)) as u32;
+    let ry = (y - my).clamp(0, (mh as i32 - min_size).max(0)) as u32;
+    let (rw, rh) = (w.min(mw - rx), h.min(mh - ry));
+    let (rw, rh) = if is_video {
+        // H.264 要求宽高为偶数
+        ((rw & !1).max(2), (rh & !1).max(2))
+    } else {
+        (rw.max(1), rh.max(1))
+    };
 
-    let fps = s.record_fps.clamp(5, 60);
+    let fps = if is_video { s.record_fps.clamp(5, 60) } else { record_gif::FPS };
     let factor = if s.record_quality == "high" { 0.16 } else { 0.08 };
     let bitrate = ((rw as f64 * rh as f64 * fps as f64 * factor) as u32).clamp(1_500_000, 40_000_000);
 
     let dir = PathBuf::from(&s.save_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("无法创建保存目录 {}", dir.display()))?;
-    let path = dir.join(format!("Recording_{}.mp4", chrono::Local::now().format("%Y%m%d_%H%M%S")));
+    let now = chrono::Local::now();
+    let path = match format {
+        RecordFormat::Mp4 => dir.join(format!("Recording_{}.mp4", now.format("%Y%m%d_%H%M%S"))),
+        RecordFormat::Gif => dir.join(format!("Recording_{}.gif", now.format("%Y%m%d_%H%M%S_%3f"))),
+    };
     let cfg = PipelineConfig {
         center: (x + w as i32 / 2, y + h as i32 / 2),
         region: (rx, ry, rw, rh),
         fps,
         bitrate,
         cursor: s.record_cursor,
-        has_sys: s.record_system_audio,
-        has_mic: s.record_mic,
+        has_sys: is_video && s.record_system_audio,
+        has_mic: is_video && s.record_mic,
+        format,
         path: path.clone(),
     };
 
     let start_pipeline = || {
-        if !s.record_background {
+        if !background {
             let monitor = Rect {
                 x: mx,
                 y: my,
@@ -461,12 +544,12 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
         Pipeline::start(&cfg)
     };
     let pipeline = start_pipeline().inspect_err(|_| close_controls(app))?;
-    *app.state::<AppState>().record.lock().unwrap() = Some(RecordHandle {
+    *st.record.lock().unwrap() = Some(RecordHandle {
         pipeline,
         path,
         has_sys: cfg.has_sys,
         has_mic: cfg.has_mic,
-        background: s.record_background,
+        background,
     });
     crate::tray::refresh(app);
     Ok(())
@@ -538,6 +621,7 @@ pub fn status(app: &AppHandle) -> RecordStatus {
             let sh = &h.pipeline.shared;
             RecordStatus {
                 recording: true,
+                format: Some(sh.format),
                 paused: sh.paused.load(Ordering::Relaxed),
                 seconds: sh.clock.lock().unwrap().active().as_secs_f64(),
                 has_sys: h.has_sys,
@@ -549,6 +633,7 @@ pub fn status(app: &AppHandle) -> RecordStatus {
         }
         None => RecordStatus {
             recording: false,
+            format: None,
             paused: false,
             seconds: 0.0,
             has_sys: false,
@@ -580,19 +665,19 @@ pub fn set_mute(app: &AppHandle, source: &str, mute: bool) {
 
 /// 停止录制，丢弃文件或完成保存
 fn stop(app: &AppHandle, cancel: bool) -> anyhow::Result<()> {
-    let Some(h) = app.state::<AppState>().record.lock().unwrap().take() else {
+    let st = app.state::<AppState>();
+    let Ok(_transition) = st.record_transition.try_lock() else {
         return Ok(());
     };
+    let Some(h) = st.record.lock().unwrap().take() else {
+        return Ok(());
+    };
+    let saved = h.pipeline.finish(&h.path, cancel);
     close_controls(app);
     crate::tray::refresh(app);
-    let saved = h.pipeline.finish();
-    if cancel {
-        let _ = std::fs::remove_file(&h.path);
-        return saved;
-    }
     saved?;
-    if !h.background {
-        if let Err(e) = crate::windows_mgr::open_video_window(app, &h.path) {
+    if !cancel && !h.background {
+        if let Err(e) = crate::windows_mgr::open_recording_window(app, &h.path) {
             eprintln!("[record] open result failed: {e:?}");
         }
     }
@@ -629,6 +714,41 @@ pub fn finish(app: &AppHandle, cancel: bool) {
 mod tests {
     use super::*;
 
+    /// 在交互式桌面验证 Windows Graphics Capture 的 GIF 输出及暂停计时。
+    #[test]
+    #[ignore]
+    fn records_gif_with_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.gif");
+        let pipeline = Pipeline::start(&PipelineConfig {
+            center: (64, 48),
+            region: (0, 0, 129, 97),
+            fps: record_gif::FPS,
+            bitrate: 0,
+            cursor: false,
+            has_sys: false,
+            has_mic: false,
+            format: RecordFormat::Gif,
+            path: path.clone(),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(650));
+        pipeline.shared.set_paused(true);
+        let paused_at = pipeline.shared.clock.lock().unwrap().ticks();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(pipeline.shared.clock.lock().unwrap().ticks(), paused_at);
+        pipeline.shared.set_paused(false);
+        std::thread::sleep(Duration::from_millis(450));
+        let elapsed = centiseconds(pipeline.shared.clock.lock().unwrap().ticks());
+        pipeline.finish(&path, false).unwrap();
+
+        let gif = gif::DecodeOptions::new().read_info(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!((gif.width(), gif.height()), (129, 97));
+        let delay: u64 = gif.into_iter().map(|frame| u64::from(frame.unwrap().delay)).sum();
+        assert!(delay.abs_diff(elapsed) <= 2, "GIF {delay} cs, 录制 {elapsed} cs");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     /// 真实录制主显示器左上角约 3 秒（含系统声音），中间暂停 1 秒：
     /// cargo test --lib record -- --ignored --nocapture
     #[test]
@@ -644,6 +764,7 @@ mod tests {
             cursor: true,
             has_sys: true,
             has_mic: false,
+            format: RecordFormat::Mp4,
             path: path.clone(),
         };
         let p = Pipeline::start(&cfg).unwrap();
@@ -653,7 +774,7 @@ mod tests {
         p.shared.set_paused(false);
         std::thread::sleep(Duration::from_millis(1500));
         let err = p.shared.error.lock().unwrap().clone();
-        p.finish().unwrap();
+        p.finish(&path, false).unwrap();
         assert!(err.is_none(), "{err:?}");
         let size = std::fs::metadata(&path).unwrap().len();
         println!("saved {} ({} KB)", path.display(), size / 1024);

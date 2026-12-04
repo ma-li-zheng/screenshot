@@ -6,6 +6,7 @@ mod commands;
 mod ocr;
 mod onnx;
 mod record;
+mod record_gif;
 mod scroll;
 mod settings;
 mod shortcut;

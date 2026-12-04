@@ -302,9 +302,17 @@ pub async fn test_translate(app: AppHandle, provider: String) -> CmdResult<Strin
 // ---------------- 录屏 ----------------
 
 #[tauri::command]
-pub fn record_start(app: AppHandle, x: i32, y: i32, w: u32, h: u32) {
+pub fn record_start(
+    app: AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    format: Option<crate::record::RecordFormat>,
+    session: Option<u64>,
+) {
     std::thread::spawn(move || {
-        if let Err(e) = crate::record::start(&app, x, y, w, h) {
+        if let Err(e) = crate::record::start(&app, x, y, w, h, format.unwrap_or_default(), session) {
             use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
             app.dialog()
                 .message(format!("{e:#}"))

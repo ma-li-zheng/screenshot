@@ -856,7 +856,8 @@ html[data-view="record-ctrl"] body {
   justify-content: center;
   background: #111;
 }
-.video-player video {
+.video-player video,
+.video-player img {
   max-width: 100%;
   max-height: 100%;
 }

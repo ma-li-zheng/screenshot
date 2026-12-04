@@ -34,6 +34,7 @@ pub struct AppState {
     pub images: Mutex<HashMap<String, ImageWin>>,
     pub ocr: Mutex<Option<crate::ocr::Engine>>,
     pub record: Mutex<Option<crate::record::RecordHandle>>,
+    pub record_transition: Mutex<()>,
     /// 通过 shot://file/<id> 提供的本地文件（录屏结果）
     pub files: Mutex<HashMap<String, PathBuf>>,
     seq: AtomicU64,
@@ -50,6 +51,7 @@ impl AppState {
             images: Mutex::new(HashMap::new()),
             ocr: Mutex::new(None),
             record: Mutex::new(None),
+            record_transition: Mutex::new(()),
             files: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
         }
