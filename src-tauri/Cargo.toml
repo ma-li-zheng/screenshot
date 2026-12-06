@@ -44,6 +44,8 @@ wasapi = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5", features = ["std"] }
+# Match the Direct3D types exposed by windows-capture.
+windows-capture-api = { package = "windows", version = "0.62", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi"] }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
@@ -52,6 +54,7 @@ windows = { version = "0.61", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_Threading",
 ] }
 
 [profile.dev]

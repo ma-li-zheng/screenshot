@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { errorText } from "../lib/ipc";
 
 interface Usage {
@@ -10,6 +10,7 @@ interface Settings {
   hotkeyCapture: string;
   hotkeyPin: string;
   hotkeyRecord: string;
+  hotkeyRecordAnnotation: string;
   saveDir: string;
   imageFormat: string;
   fileNamePrefix: string;
@@ -128,26 +129,41 @@ export function SettingsView() {
   const [month, setMonth] = useState("");
   const [secrets, setSecrets] = useState<Secrets>({});
   const [msg, setMsg] = useState<Msg>(null);
+  const savedSecrets = useRef<Secrets>({});
+  const saving = useRef<Promise<string[]> | null>(null);
 
   const load = async () => {
-    const r = await invoke<{ settings: Settings; month: string }>("get_settings");
+    const [r, entries] = await Promise.all([
+      invoke<{ settings: Settings; month: string }>("get_settings"),
+      Promise.all(PROVIDERS.map(async (p) => [p.id, (await invoke<Record<string, string>>("get_secret", { provider: p.id })) ?? {}] as const)),
+    ]);
+    const all = Object.fromEntries(entries);
+    savedSecrets.current = all;
+    setSecrets(all);
     setS(r.settings);
     setMonth(r.month);
-    const all: Secrets = {};
-    for (const p of PROVIDERS) all[p.id] = (await invoke<Record<string, string>>("get_secret", { provider: p.id })) ?? {};
-    setSecrets(all);
   };
   useEffect(() => {
-    load();
+    void load().catch((e) => setMsg({ ok: false, text: errorText(e) }));
   }, []);
 
-  if (!s) return null;
+  if (!s) return <div className="settings">{msg?.text ?? "正在读取设置…"}</div>;
   // 函数式更新：连续调用多次也不会互相覆盖
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS((prev) => (prev ? { ...prev, [k]: v } : prev));
 
-  const persist = async () => {
-    for (const p of PROVIDERS) await invoke("set_secret", { provider: p.id, value: secrets[p.id] ?? {} });
-    return invoke<string[]>("save_settings", { value: s });
+  const persist = () => {
+    saving.current ??= (async () => {
+      const errors = await invoke<string[]>("save_settings", { value: s });
+      for (const p of PROVIDERS) {
+        const value = secrets[p.id] ?? {};
+        const previous = savedSecrets.current[p.id] ?? {};
+        if (p.fields.every(({ key }) => (value[key] ?? "") === (previous[key] ?? ""))) continue;
+        await invoke("set_secret", { provider: p.id, value });
+        savedSecrets.current[p.id] = value;
+      }
+      return errors;
+    })().finally(() => { saving.current = null; });
+    return saving.current;
   };
 
   const save = async () => {
@@ -179,6 +195,11 @@ export function SettingsView() {
         <label>录屏</label>
         <HotkeyInput value={s.hotkeyRecord} onChange={(v) => set("hotkeyRecord", v)} />
         <span className="muted">录制中再按一次停止</span>
+      </div>
+      <div className="row">
+        <label>录屏批注</label>
+        <HotkeyInput value={s.hotkeyRecordAnnotation} onChange={(v) => set("hotkeyRecordAnnotation", v)} />
+        <span className="muted">录制时切换批注，后台录制也可用</span>
       </div>
       <div className="hint">点击输入框后按下组合键；按 Backspace 清除。</div>
 
@@ -246,7 +267,7 @@ export function SettingsView() {
         </label>
       </div>
       <div className="hint" id="record-background-hint">
-        后台录制适用于 MP4。录制时隐藏边框和控制条，用录屏快捷键或托盘菜单停止。
+        后台录制适用于 MP4。边框和控制条默认隐藏，可用录屏批注快捷键切换批注，或从托盘调出工具。用录屏快捷键或托盘菜单停止。
       </div>
 
       <h2>启动</h2>

@@ -7,6 +7,7 @@ mod ocr;
 mod onnx;
 mod record;
 mod record_gif;
+mod record_readback;
 mod scroll;
 mod settings;
 mod shortcut;
@@ -88,6 +89,7 @@ pub fn run() {
             commands::set_secret,
             commands::record_start,
             commands::record_status,
+            commands::record_annotation_ready,
             commands::record_pause,
             commands::record_mute,
             commands::record_stop,

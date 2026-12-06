@@ -12,7 +12,7 @@ export function OcrView() {
   const [status, setStatus] = useState<Status>("loading");
   const [error, setError] = useState("");
   const [text, setText] = useState("");
-  const [tr, setTr] = useState<TranslateResult | null>(null);
+  const [tr, setTr] = useState<(TranslateResult & { hasImage: boolean }) | null>(null);
   const [trStatus, setTrStatus] = useState<Status | "idle">("idle");
   const [trError, setTrError] = useState("");
   const [showTranslated, setShowTranslated] = useState(false);
@@ -27,15 +27,19 @@ export function OcrView() {
     setTimeout(() => setToast(null), 1500);
   };
 
-  const runTranslate = async (ls: OcrLine[]) => {
-    if (!ls.length) return;
+  const runTranslate = async () => {
+    const source = text.split(/\r?\n/).map((line) => line.trim());
+    const texts = source.filter(Boolean);
+    if (!texts.length) return;
+    const hasImage = source.length === lines.length;
     setTrStatus("loading");
     setTrError("");
     try {
-      const r = await invoke<TranslateResult>("translate_texts", { texts: ls.map((l) => l.text) });
-      setTr(r);
+      const r = await invoke<TranslateResult>("translate_texts", { texts });
+      let i = 0;
+      setTr({ ...r, texts: source.map((line) => line ? r.texts[i++] ?? "" : ""), hasImage });
       setTrStatus("ok");
-      setShowTranslated(true);
+      setShowTranslated(hasImage);
     } catch (e) {
       setTrError(errorText(e));
       setTrStatus("error");
@@ -43,20 +47,27 @@ export function OcrView() {
   };
 
   useEffect(() => {
-    invoke<ImageWin | null>("image_info").then(async (v) => {
-      if (!v) return;
-      setInfo(v);
+    let active = true;
+    const recognize = async () => {
       try {
+        const v = await invoke<ImageWin | null>("image_info");
+        if (!active) return;
+        if (!v) throw new Error("图片不存在");
+        setInfo(v);
         const r = await invoke<OcrLine[]>("ocr_image", { key: v.key });
+        if (!active) return;
         setLines(r);
         setText(r.map((l) => l.text).join("\n"));
         // 只做识别；翻译由用户点「翻译」再进行
         setStatus("ok");
       } catch (e) {
+        if (!active) return;
         setError(errorText(e));
         setStatus("error");
       }
-    });
+    };
+    void recognize();
+    return () => { active = false; };
   }, []);
 
   // 计算图片显示缩放，用于叠加可选中文字
@@ -71,7 +82,7 @@ export function OcrView() {
   // 生成译文覆盖图
   useEffect(() => {
     const c = trCanvas.current;
-    if (!c || !img || !tr || !info) return;
+    if (!c || !img || !tr?.hasImage || !info) return;
     try {
       drawTranslated(c, img, info, lines, tr.texts);
     } catch (e) {
@@ -123,7 +134,7 @@ export function OcrView() {
     say("已复制");
   };
 
-  if (!info) return null;
+  if (!info) return <div className="ocr-status">{status === "error" ? error : "正在读取图片…"}</div>;
   const translatedText = tr ? tr.texts.join("\n") : "";
   return (
     <div className="ocr-root">
@@ -140,7 +151,7 @@ export function OcrView() {
             style={{ display: showTranslated && tr ? undefined : "none", maxWidth: "100%", width: info.width / devicePixelRatio }}
           />
         </div>
-        {tr && (
+        {tr?.hasImage && (
           <div className="ocr-left-bar">
             <label>
               <input type="checkbox" checked={showTranslated} onChange={(e) => setShowTranslated(e.target.checked)} /> 显示译文图
@@ -165,7 +176,7 @@ export function OcrView() {
               <button onClick={() => copy(text)} disabled={!text}>
                 复制全部
               </button>
-              <button className="primary" onClick={() => runTranslate(lines)} disabled={!lines.length || trStatus === "loading"}>
+              <button className="primary" onClick={runTranslate} disabled={!text.trim() || trStatus === "loading"}>
                 {trStatus === "loading" ? "翻译中…" : tr ? "重新翻译" : "翻译"}
               </button>
             </div>

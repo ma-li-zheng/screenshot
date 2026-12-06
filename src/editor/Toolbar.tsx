@@ -20,9 +20,10 @@ import {
   X,
 } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
+import { TOOL_SHORTCUTS } from "./drawing";
 import { useEditor } from "./store";
 import type { Tool } from "./types";
-import { COLORS, SIZES } from "./types";
+import { COLORS, isLiveTool, SIZES } from "./types";
 
 export type ToolbarAction = "undo" | "redo" | "long" | "record" | "gif" | "ocr" | "pin" | "save" | "cancel" | "done";
 
@@ -57,16 +58,7 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
 
   const bar = (
     <div className="toolbar" onMouseDown={(e) => e.stopPropagation()}>
-      {TOOLS.map((t) => (
-        <button
-          key={t.tool}
-          className={tool === t.tool ? "active" : ""}
-          title={t.tip}
-          onClick={() => setTool(tool === t.tool ? null : t.tool)}
-        >
-          {t.icon}
-        </button>
-      ))}
+      <AnnotationButtons tool={tool} onTool={(next) => setTool(tool === next ? null : next)} />
       <span className="sep" />
       <button title="撤销 (Ctrl+Z)" disabled={!canUndo} onClick={() => onAction("undo")}>
         <Undo2 size={18} />
@@ -121,12 +113,40 @@ export function Toolbar({ style, mode, onAction, propsBelow = true }: Props) {
   );
 }
 
+export function AnnotationButtons({ tool, onTool, live = false }: {
+  tool: Tool | null;
+  onTool: (tool: Tool) => void;
+  live?: boolean;
+}) {
+  return TOOLS.filter(({ tool }) => !live || isLiveTool(tool)).map((t) => (
+    <button
+      key={t.tool}
+      className={tool === t.tool ? "active" : ""}
+      aria-pressed={tool === t.tool}
+      title={`${t.tip} (${TOOL_SHORTCUTS[t.tool]})`}
+      onClick={() => onTool(t.tool)}
+    >
+      {t.icon}
+    </button>
+  ));
+}
+
 function PropsBar() {
   const tool = useEditor((s) => s.tool)!;
   const color = useEditor((s) => s.color);
   const sizeIdx = useEditor((s) => s.sizeIdx[tool]);
   const setColor = useEditor((s) => s.setColor);
   const setSizeIdx = useEditor((s) => s.setSizeIdx);
+  return <AnnotationProperties {...{ tool, color, sizeIdx, setColor, setSizeIdx }} />;
+}
+
+export function AnnotationProperties({ tool, color, sizeIdx, setColor, setSizeIdx }: {
+  tool: Tool;
+  color: string;
+  sizeIdx: number;
+  setColor: (color: string) => void;
+  setSizeIdx: (index: number) => void;
+}) {
   const noColor = tool === "mosaic" || tool === "blur";
   return (
     <div className="propsbar" onMouseDown={(e) => e.stopPropagation()}>

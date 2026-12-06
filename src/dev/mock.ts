@@ -3,6 +3,7 @@ const settings = {
   hotkeyCapture: "Alt+Shift+A",
   hotkeyPin: "Alt+Shift+P",
   hotkeyRecord: "Alt+Shift+R",
+  hotkeyRecordAnnotation: "Alt+Shift+B",
   recordFps: 30,
   recordQuality: "standard",
   recordCursor: true,

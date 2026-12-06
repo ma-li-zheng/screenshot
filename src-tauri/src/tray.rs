@@ -9,17 +9,22 @@ const TRAY_ID: &str = "main";
 const IDLE_TOOLTIP: &str = "Screenshot 截图";
 
 fn build_menu(app: &AppHandle, recording: bool) -> tauri::Result<Menu<tauri::Wry>> {
-    let (cap, pin, rec) = {
+    let (cap, pin, rec, annotation) = {
         let st = app.state::<AppState>();
         let s = st.settings.lock().unwrap();
-        (s.hotkey_capture.clone(), s.hotkey_pin.clone(), s.hotkey_record.clone())
+        (
+            s.hotkey_capture.clone(),
+            s.hotkey_pin.clone(),
+            s.hotkey_record.clone(),
+            s.hotkey_record_annotation.clone(),
+        )
     };
     let rec_text = if recording {
         format!("停止录屏\t{rec}")
     } else {
         format!("录屏\t{rec}")
     };
-    Menu::with_items(
+    let menu = Menu::with_items(
         app,
         &[
             &MenuItem::with_id(app, "capture", format!("截图\t{cap}"), true, None::<&str>)?,
@@ -30,7 +35,12 @@ fn build_menu(app: &AppHandle, recording: bool) -> tauri::Result<Menu<tauri::Wry
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?,
         ],
-    )
+    )?;
+    if recording {
+        let text = if annotation.is_empty() { "录屏批注工具".to_owned() } else { format!("录屏批注工具\t{annotation}") };
+        menu.insert(&MenuItem::with_id(app, "record-controls", text, true, None::<&str>)?, 3)?;
+    }
+    Ok(menu)
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -45,6 +55,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "capture" => capture::start(app, 200),
             "pin" => windows_mgr::pin_from_clipboard(app),
             "record" => crate::record::toggle(app, 200),
+            "record-controls" => {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::record::open_controls(&app, false) {
+                        eprintln!("[record] open annotation controls failed: {e:?}");
+                    }
+                });
+            }
             "settings" => windows_mgr::open_settings(app),
             "quit" => app.exit(0),
             _ => {}

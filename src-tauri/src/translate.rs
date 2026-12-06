@@ -1,5 +1,6 @@
 //! 翻译：腾讯云机器翻译 / 百度翻译开放平台 / 微软 Azure Translator（均使用官方免费额度）
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context};
 use hmac::{Hmac, Mac};
@@ -34,10 +35,7 @@ pub async fn translate(
     texts: &[String],
     to: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("Screenshot/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(if provider == "openai" { 120 } else { 20 }))
-        .build()?;
+    let client = translation_client(provider)?;
     let mut out = Vec::with_capacity(texts.len());
     // 按服务商的单次上限分批
     let limit = match provider {
@@ -67,15 +65,27 @@ pub async fn translate(
             tokio_sleep(250).await;
         }
         let r = match provider {
-            "tencent" => tencent(&client, secret, b, to).await?,
-            "baidu" => baidu(&client, secret, b, to).await?,
-            "azure" => azure(&client, secret, &cfg.azure_region, b, to).await?,
-            "openai" => openai(&client, secret, &cfg.openai_base_url, &cfg.openai_model, b, to).await?,
+            "tencent" => tencent(client, secret, b, to).await?,
+            "baidu" => baidu(client, secret, b, to).await?,
+            "azure" => azure(client, secret, &cfg.azure_region, b, to).await?,
+            "openai" => openai(client, secret, &cfg.openai_base_url, &cfg.openai_model, b, to).await?,
             _ => bail!("未知的翻译服务: {provider}"),
         };
         out.extend(r);
     }
     Ok(out)
+}
+
+fn translation_client(provider: &str) -> anyhow::Result<&'static reqwest::Client> {
+    static SHORT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    static LONG: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    let (pool, timeout) = if provider == "openai" { (&LONG, 120) } else { (&SHORT, 20) };
+    pool.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("Screenshot/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(timeout))
+            .build()
+    }).as_ref().map_err(|e| anyhow!("无法初始化翻译连接：{e}"))
 }
 
 async fn tokio_sleep(ms: u64) {

@@ -9,6 +9,7 @@ use tauri::{
 };
 
 use crate::state::AppState;
+use crate::cli::CaptureReply;
 use crate::stitch::{Push, Stitcher};
 use crate::{capture, clipboard, win32, windows_mgr};
 
@@ -39,12 +40,8 @@ struct Progress {
 }
 
 /// rect 为屏幕物理坐标
-pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<()> {
+pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32, session: u64) -> anyhow::Result<()> {
     let st = app.state::<AppState>();
-    if st.scroll.lock().unwrap().is_some() {
-        return Ok(());
-    }
-    capture::end(app);
 
     let mon = xcap::Monitor::from_point(x + w as i32 / 2, y + h as i32 / 2)?;
     let (mx, my) = (mon.x()?, mon.y()?);
@@ -58,12 +55,39 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
 
     let stop = Arc::new(AtomicU8::new(RUN));
     let auto = Arc::new(AtomicBool::new(false));
-    *st.scroll.lock().unwrap() = Some(ScrollHandle {
-        stop: stop.clone(),
-        auto: auto.clone(),
-        center: (mx + (rx + rw / 2) as i32, my + (ry + rh / 2) as i32),
-    });
+    let probe = (mx + (rx + rw / 2) as i32, my + (ry + rh / 2) as i32);
+    {
+        let mut active = st.scroll.lock().unwrap();
+        if active.is_some() {
+            return Ok(());
+        }
+        *active = Some(ScrollHandle { stop: stop.clone(), auto: auto.clone(), center: probe });
+    }
+    if !capture::end_session(app, session, CaptureReply::Cancelled) {
+        st.scroll.lock().unwrap().take();
+        return Ok(());
+    }
+    let monitor = win32::Rect { x: mx, y: my, w: mw as i32, h: mh as i32 };
+    let selection = win32::Rect { x: mx + rx as i32, y: my + ry as i32, w: rw as i32, h: rh as i32 };
+    if let Err(e) = show_controls(app, monitor, selection, scale) {
+        close_controls(app);
+        return Err(e);
+    }
+    win32::activate_window_at(probe.0, probe.1);
 
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        // Monitor 不能跨线程传递，在采集线程里重新获取。
+        let result = match xcap::Monitor::from_point(probe.0, probe.1) {
+            Ok(mon) => run_loop(&app2, &mon, (rx, ry, rw, rh), &stop, &auto),
+            Err(_) => None,
+        };
+        finish(&app2, result);
+    });
+    Ok(())
+}
+
+fn show_controls(app: &AppHandle, monitor: win32::Rect, selection: win32::Rect, scale: f64) -> anyhow::Result<()> {
     // 选区边框：透明、鼠标穿透、不出现在截图中
     let b = (3.0 * scale).round() as i32;
     let frame = WebviewWindowBuilder::new(app, "scroll-frame", WebviewUrl::App("index.html#scroll-frame".into()))
@@ -77,26 +101,26 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
         .focused(false)
         .visible(false)
         .build()?;
-    frame.set_position(PhysicalPosition::new(mx + rx as i32 - b, my + ry as i32 - b))?;
-    frame.set_size(PhysicalSize::new(rw + 2 * b as u32, rh + 2 * b as u32))?;
+    frame.set_position(PhysicalPosition::new(selection.x - b, selection.y - b))?;
+    frame.set_size(PhysicalSize::new((selection.w + 2 * b) as u32, (selection.h + 2 * b) as u32))?;
     frame.set_ignore_cursor_events(true)?;
     win32::exclude_from_capture(frame.hwnd()?.0 as isize);
     frame.show()?;
 
     // 控制条 + 实时预览：优先放在选区右侧，其次左侧，最后放在选区内
     let cw = (230.0 * scale) as i32;
-    let ch = ((rh as f64).min(560.0 * scale)).max(300.0 * scale) as i32;
+    let ch = ((selection.h as f64).min(560.0 * scale)).max(300.0 * scale) as i32;
     let gap = (10.0 * scale) as i32;
-    let right_x = mx + (rx + rw) as i32 + gap;
-    let left_x = mx + rx as i32 - gap - cw;
-    let cx = if right_x + cw <= mx + mw as i32 {
+    let right_x = selection.x + selection.w + gap;
+    let left_x = selection.x - gap - cw;
+    let cx = if right_x + cw <= monitor.x + monitor.w {
         right_x
-    } else if left_x >= mx {
+    } else if left_x >= monitor.x {
         left_x
     } else {
-        mx + (rx + rw) as i32 - cw - gap
-    };
-    let cy = (my + ry as i32).min(my + mh as i32 - ch).max(my);
+        selection.x + selection.w - cw - gap
+    }.clamp(monitor.x, monitor.x + (monitor.w - cw).max(0));
+    let cy = selection.y.min(monitor.y + monitor.h - ch).max(monitor.y);
     let ctrl = WebviewWindowBuilder::new(app, "scroll-ctrl", WebviewUrl::App("index.html#scroll-ctrl".into()))
         .title("长截图")
         .decorations(false)
@@ -109,20 +133,14 @@ pub fn start(app: &AppHandle, x: i32, y: i32, w: u32, h: u32) -> anyhow::Result<
     ctrl.set_position(PhysicalPosition::new(cx, cy))?;
     ctrl.set_size(PhysicalSize::new(cw as u32, ch as u32))?;
     win32::exclude_from_capture(ctrl.hwnd()?.0 as isize);
-    ctrl.show()?;
-    // 让用户的滚轮直接作用到选区下方的窗口
-    win32::activate_window_at(mx + (rx + rw / 2) as i32, my + (ry + rh / 2) as i32);
-
-    let app2 = app.clone();
-    let probe = (mx + (rx + rw / 2) as i32, my + (ry + rh / 2) as i32);
-    std::thread::spawn(move || {
-        // Monitor 不能跨线程传递，在采集线程里重新获取
-        let result = match xcap::Monitor::from_point(probe.0, probe.1) {
-            Ok(mon) => run_loop(&app2, &mon, (rx, ry, rw, rh), &stop, &auto),
-            Err(_) => None,
-        };
-        finish(&app2, result);
+    let app = app.clone();
+    ctrl.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            stop(&app, true);
+        }
     });
+    ctrl.show()?;
     Ok(())
 }
 
@@ -242,15 +260,19 @@ fn run_loop(
     stitcher.result()
 }
 
-fn finish(app: &AppHandle, result: Option<image::RgbaImage>) {
+fn close_controls(app: &AppHandle) {
     let st = app.state::<AppState>();
-    *st.scroll.lock().unwrap() = None;
     st.remove_blobs_with_prefix("scroll/preview/");
     for label in ["scroll-frame", "scroll-ctrl"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.destroy();
         }
     }
+    st.scroll.lock().unwrap().take();
+}
+
+fn finish(app: &AppHandle, result: Option<image::RgbaImage>) {
+    close_controls(app);
     if let Some(img) = result {
         if let Ok(png) = clipboard::encode_png(&img) {
             if let Err(e) = windows_mgr::open_image_window(app, png, "image") {
@@ -278,6 +300,6 @@ pub fn stop(app: &AppHandle, cancel: bool) {
     let guard = st.scroll.lock().unwrap();
     eprintln!("[scroll] stop cancel = {cancel}");
     if let Some(h) = guard.as_ref() {
-        h.stop.store(if cancel { CANCEL } else { FINISH }, Ordering::Relaxed);
+        let _ = h.stop.compare_exchange(RUN, if cancel { CANCEL } else { FINISH }, Ordering::Relaxed, Ordering::Relaxed);
     }
 }

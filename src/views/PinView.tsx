@@ -17,14 +17,21 @@ export function PinView() {
   const [hint, setHint] = useState<string | null>(null);
   const hintTimer = useRef<number>(0);
   const lastDown = useRef({ t: 0, x: 0, y: 0 });
-  const state = useRef({ zoom, opacity });
-  state.current = { zoom, opacity };
+  const appliedZoom = useRef(1);
+  const requestedZoom = useRef(1);
+  const opacityRef = useRef(1);
+  const pendingZoom = useRef<{ value: number; x?: number; y?: number } | null>(null);
+  const zoomFrame = useRef<number | null>(null);
+  const resizing = useRef(false);
 
   useEffect(() => {
-    invoke<ImageWin | null>("image_info").then(setInfo);
+    invoke<ImageWin | null>("image_info").then(setInfo).catch((e) => flash(errorText(e)));
     const un = win.onFocusChanged(({ payload }) => setFocused(payload));
     return () => {
-      un.then((f) => f());
+      void un.then((f) => f()).catch(console.error);
+      clearTimeout(hintTimer.current);
+      if (zoomFrame.current !== null) cancelAnimationFrame(zoomFrame.current);
+      pendingZoom.current = null;
     };
   }, []);
 
@@ -45,28 +52,47 @@ export function PinView() {
   };
 
   /** 以 (clientX, clientY) 为锚点缩放 */
-  const applyZoom = async (next: number, cx?: number, cy?: number) => {
+  const applyZoom = (next: number, x?: number, y?: number) => {
     if (!info) return;
-    const dpr = window.devicePixelRatio || 1;
-    const k = next / state.current.zoom;
-    const m = Math.round(MARGIN * dpr);
-    const w = Math.max(8, Math.round(info.width * next)) + 2 * m;
-    const h = Math.max(8, Math.round(info.height * next)) + 2 * m;
-    const pos = await win.outerPosition();
-    const ax = cx ?? window.innerWidth / 2;
-    const ay = cy ?? window.innerHeight / 2;
-    const ux = (ax - MARGIN) * dpr;
-    const uy = (ay - MARGIN) * dpr;
-    const nx = Math.round(pos.x + ax * dpr - ux * k - m);
-    const ny = Math.round(pos.y + ay * dpr - uy * k - m);
-    setZoom(next);
-    await win.setSize(new PhysicalSize(w, h));
-    await win.setPosition(new PhysicalPosition(nx, ny));
-    flash(`${Math.round(next * 100)}%`);
+    requestedZoom.current = next;
+    pendingZoom.current = { value: next, x, y };
+    if (resizing.current || zoomFrame.current !== null) return;
+    zoomFrame.current = requestAnimationFrame(async () => {
+      zoomFrame.current = null;
+      resizing.current = true;
+      try {
+        while (pendingZoom.current) {
+          const job = pendingZoom.current;
+          pendingZoom.current = null;
+          const k = job.value / appliedZoom.current;
+          const dpr = window.devicePixelRatio || 1;
+          const m = Math.round(MARGIN * dpr);
+          const w = Math.max(8, Math.round(info.width * job.value)) + 2 * m;
+          const h = Math.max(8, Math.round(info.height * job.value)) + 2 * m;
+          const pos = await win.outerPosition();
+          const ax = job.x ?? window.innerWidth / 2;
+          const ay = job.y ?? window.innerHeight / 2;
+          const nx = Math.round(pos.x + (ax - (ax - MARGIN) * k) * dpr - m);
+          const ny = Math.round(pos.y + (ay - (ay - MARGIN) * k) * dpr - m);
+          await win.setSize(new PhysicalSize(w, h));
+          appliedZoom.current = job.value;
+          setZoom(job.value);
+          await win.setPosition(new PhysicalPosition(nx, ny));
+        }
+        flash(`${Math.round(appliedZoom.current * 100)}%`);
+      } catch (e) {
+        pendingZoom.current = null;
+        requestedZoom.current = appliedZoom.current;
+        flash(errorText(e));
+      } finally {
+        resizing.current = false;
+      }
+    });
   };
 
   const applyOpacity = (v: number) => {
     const o = Math.min(1, Math.max(0.1, Math.round(v * 10) / 10));
+    opacityRef.current = o;
     setOpacity(o);
     flash(`不透明度 ${Math.round(o * 100)}%`);
   };
@@ -124,9 +150,9 @@ export function PinView() {
         win.startDragging();
       }}
       onWheel={(e) => {
-        if (e.ctrlKey) applyOpacity(state.current.opacity + (e.deltaY < 0 ? 0.1 : -0.1));
+        if (e.ctrlKey) applyOpacity(opacityRef.current + (e.deltaY < 0 ? 0.1 : -0.1));
         else {
-          const z = state.current.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1);
+          const z = requestedZoom.current * (e.deltaY < 0 ? 1.1 : 1 / 1.1);
           applyZoom(Math.min(8, Math.max(0.1, z)), e.clientX, e.clientY);
         }
       }}

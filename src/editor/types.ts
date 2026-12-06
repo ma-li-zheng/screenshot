@@ -10,6 +10,10 @@ export type Tool =
   | "blur"
   | "number";
 
+export function isLiveTool(tool: Tool): boolean {
+  return tool !== "mosaic" && tool !== "blur";
+}
+
 export interface Shape {
   id: string;
   type: Tool;
@@ -58,6 +62,8 @@ export const SIZES: Record<Tool, number[]> = {
 };
 
 export const FONT_FAMILY = '"Microsoft YaHei", "PingFang SC", sans-serif';
+export const HIGHLIGHTER_OPACITY = 0.4;
+export const arrowHeadSize = (strokeWidth: number) => strokeWidth * 3 + 6;
 
 export function normRect(x1: number, y1: number, x2: number, y2: number): Rect {
   return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };

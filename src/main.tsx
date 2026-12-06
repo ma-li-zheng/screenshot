@@ -35,6 +35,7 @@ const views: Record<string, LazyExoticComponent<ComponentType>> = {
   "scroll-ctrl": named(() => import("./views/ScrollViews"), "ScrollCtrl"),
   "record-frame": named(() => import("./views/RecordViews"), "RecordFrame"),
   "record-ctrl": named(() => import("./views/RecordViews"), "RecordCtrl"),
+  "record-annotation": named(() => import("./views/RecordAnnotation"), "RecordAnnotation"),
   video: lazy(() => import("./views/VideoView").then((m) => ({ default: () => <m.VideoView id={param} /> }))),
   settings: named(() => import("./views/SettingsView"), "SettingsView"),
 };

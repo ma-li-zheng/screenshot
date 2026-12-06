@@ -98,14 +98,14 @@ pub fn open_image_window(app: &AppHandle, png: Vec<u8>, mode: &str) -> anyhow::R
         "translate" => ("翻译", 1100.0_f64.min(mw * 0.9), 700.0_f64.min(mh * 0.85)),
         _ => (
             "长截图",
-            (w as f64 / scale + 40.0).clamp(640.0, mw * 0.9),
+            (w as f64 / scale + 40.0).max(640.0).min(mw * 0.9),
             mh * 0.85,
         ),
     };
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("index.html#{mode}").into()))
         .title(title)
         .inner_size(lw, lh)
-        .min_inner_size(480.0, 360.0)
+        .min_inner_size(480.0_f64.min(lw), 360.0_f64.min(lh))
         .visible(false)
         .build()?;
     // 放到光标所在显示器的中央
@@ -127,12 +127,13 @@ pub fn open_recording_window(app: &AppHandle, path: &std::path::Path) -> anyhow:
     let (cx, cy) = crate::win32::cursor_pos();
     let mon = xcap::Monitor::from_point(cx, cy)?;
     let scale = mon.scale_factor()? as f64;
-    let (lw, lh) = (880.0, 640.0);
+    let lw = 880.0_f64.min(mon.width()? as f64 / scale * 0.9);
+    let lh = 640.0_f64.min(mon.height()? as f64 / scale * 0.85);
     let title = if path.extension().is_some_and(|ext| ext == "gif") { "GIF 录制完成" } else { "录屏完成" };
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(format!("index.html#video={id}").into()))
         .title(title)
         .inner_size(lw, lh)
-        .min_inner_size(520.0, 400.0)
+        .min_inner_size(520.0_f64.min(lw), 400.0_f64.min(lh))
         .visible(false)
         .build()?;
     let px = mon.x()? + ((mon.width()? as f64 - lw * scale) / 2.0) as i32;

@@ -102,13 +102,19 @@ impl Stitcher {
         if img.width() == 0 || img.height() == 0 {
             return Push::Lost;
         }
+        // 页面没动时直接比较像素，跳过逐行哈希和拼接搜索。
+        if self.prev.as_ref().is_some_and(|prev| {
+            prev.img.dimensions() != img.dimensions() || prev.img.as_raw() == img.as_raw()
+        }) {
+            return Push::Same;
+        }
         let cur = Frame::new(img);
         let Some(prev) = &self.prev else {
             self.first = Some(cur.img.clone());
             self.prev = Some(cur);
             return Push::Same;
         };
-        if prev.img.dimensions() != cur.img.dimensions() || prev.cells == cur.cells {
+        if prev.cells == cur.cells {
             return Push::Same;
         }
         let h = cur.rows();

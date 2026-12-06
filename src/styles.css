@@ -29,7 +29,9 @@ html[data-view="pin"] body,
 html[data-view="scroll-frame"],
 html[data-view="scroll-frame"] body,
 html[data-view="record-frame"],
-html[data-view="record-frame"] body {
+html[data-view="record-frame"] body,
+html[data-view="record-annotation"],
+html[data-view="record-annotation"] body {
   background: transparent;
   overflow: hidden;
 }
@@ -764,6 +766,20 @@ html[data-view="settings"] body {
   inset: 0;
   border: 3px solid #f5222d;
 }
+.record-annotation {
+  position: fixed;
+  inset: 0;
+}
+.record-draft {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.record-annotation .text-editor {
+  border-color: transparent;
+}
 html[data-view="record-ctrl"] body {
   background: #1f1f1f;
   overflow: hidden;
@@ -772,7 +788,7 @@ html[data-view="record-ctrl"] body {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 100%;
+  height: 48px;
   padding: 0 8px;
   background: #1f1f1f;
   color: #fff;
@@ -793,6 +809,25 @@ html[data-view="record-ctrl"] body {
 }
 .record-ctrl button:hover:not(:disabled) {
   background: #3a3a3a;
+}
+.record-ctrl button.active,
+.record-ctrl button.active:hover {
+  background: #e6f0ff;
+  color: #1677ff;
+}
+.record-ctrl button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.record-annotation-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
 }
 .record-ctrl button.off {
   color: #888;

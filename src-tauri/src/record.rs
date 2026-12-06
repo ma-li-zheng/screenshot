@@ -3,13 +3,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder, VideoSettingsSubType,
@@ -25,6 +25,7 @@ use windows_capture::settings::{
 use crate::capture;
 use crate::cli::CaptureReply;
 use crate::record_gif::{self, GifRecording};
+use crate::record_readback::Readback;
 use crate::state::AppState;
 use crate::win32::{self, Rect};
 
@@ -68,6 +69,12 @@ impl Clock {
     }
 }
 
+#[derive(Default)]
+struct FrameQueue {
+    readback: Option<Readback>,
+    end: Option<i64>,
+}
+
 struct Shared {
     stop: AtomicBool,
     paused: AtomicBool,
@@ -76,9 +83,8 @@ struct Shared {
     clock: Mutex<Clock>,
     encoder: Mutex<Option<RecordingEncoder>>,
     format: RecordFormat,
-    /// 最近一帧（BGRA，自下而上），画面静止时重复发送
-    last_frame: Mutex<Option<Arc<Vec<u8>>>>,
-    last_ts: Mutex<i64>,
+    frames: Mutex<FrameQueue>,
+    frame_ready: Condvar,
     frame_interval: i64,
     /// 选区（相对显示器的物理像素）
     region: (u32, u32, u32, u32),
@@ -86,13 +92,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn send_frame(&self, buf: &[u8], ts: i64) {
-        if let Some(RecordingEncoder::Mp4(enc)) = self.encoder.lock().unwrap().as_mut() {
-            if let Err(e) = enc.send_frame_buffer(buf, ts) {
-                self.error.lock().unwrap().get_or_insert_with(|| format!("视频编码失败：{e}"));
-            }
+    fn encode_frame(&self, pixels: &[u8], ts: i64) -> anyhow::Result<()> {
+        let (_, _, width, height) = self.region;
+        match self.encoder.lock().unwrap().as_mut() {
+            Some(RecordingEncoder::Mp4(enc)) => enc.send_frame_buffer(pixels, ts).context("视频编码失败"),
+            Some(RecordingEncoder::Gif(enc)) => enc.add_frame(pixels, width, height, centiseconds(ts)).context("GIF 编码失败"),
+            None => Ok(()),
         }
-        *self.last_ts.lock().unwrap() = ts;
+    }
+
+    fn fail(&self, message: String) {
+        self.error.lock().unwrap().get_or_insert(message);
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     fn set_paused(&self, paused: bool) {
@@ -111,7 +122,7 @@ impl Shared {
 
 struct Recorder {
     shared: Arc<Shared>,
-    scratch: Vec<u8>,
+    last_queued: Option<i64>,
 }
 
 impl GraphicsCaptureApiHandler for Recorder {
@@ -119,9 +130,11 @@ impl GraphicsCaptureApiHandler for Recorder {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let buffer = Readback::new(&ctx.device, ctx.device_context, ctx.flags.region)?;
+        ctx.flags.frames.lock().unwrap().readback = Some(buffer);
         Ok(Self {
             shared: ctx.flags,
-            scratch: Vec::new(),
+            last_queued: None,
         })
     }
 
@@ -135,37 +148,72 @@ impl GraphicsCaptureApiHandler for Recorder {
             return Ok(());
         }
         let ts = sh.clock.lock().unwrap().ticks();
-        // 帧率限制
-        let last = *sh.last_ts.lock().unwrap();
-        if last > 0 && ts - last < sh.frame_interval * 9 / 10 {
+        if self.last_queued.is_some_and(|last| ts - last < sh.frame_interval * 9 / 10) {
             return Ok(());
         }
-        let (x, y, w, h) = sh.region;
-        if x + w > frame.width() || y + h > frame.height() {
-            return Ok(());
+        // Windows 只有一个待归还的采集帧。读回线程正忙时直接跳帧。
+        let Ok(mut queue) = sh.frames.try_lock() else { return Ok(()) };
+        if queue.readback.as_mut().is_some_and(|buffer| buffer.queue(frame, ts)) {
+            self.last_queued = Some(ts);
+            sh.frame_ready.notify_one();
         }
-        let buffer = frame.buffer_crop(x, y, x + w, y + h)?;
-        let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
-        if sh.format == RecordFormat::Gif {
-            if let Some(RecordingEncoder::Gif(enc)) = sh.encoder.lock().unwrap().as_mut() {
-                if let Err(e) = enc.add_frame(pixels, w, h, centiseconds(ts)) {
-                    sh.error.lock().unwrap().get_or_insert_with(|| format!("GIF 编码失败：{e:#}"));
-                    control.stop();
-                }
-            }
-            *sh.last_ts.lock().unwrap() = ts;
-            return Ok(());
-        }
-        // 编码器要求自下而上的行顺序
-        let row = (w * 4) as usize;
-        let mut flipped = vec![0u8; row * h as usize];
-        for (i, line) in pixels.chunks_exact(row).enumerate() {
-            let dst = (h as usize - 1 - i) * row;
-            flipped[dst..dst + row].copy_from_slice(line);
-        }
-        sh.send_frame(&flipped, ts);
-        *sh.last_frame.lock().unwrap() = Some(Arc::new(flipped));
         Ok(())
+    }
+}
+
+fn write_frames(sh: &Shared) -> anyhow::Result<()> {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+
+    // Give the annotation window and input handling priority when encoding falls behind.
+    unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+    let mp4 = sh.format == RecordFormat::Mp4;
+    let mut pixels = Vec::new();
+    let mut last_pixels = Vec::new();
+    let mut last_ts = None;
+    let mut draining_since = None;
+    loop {
+        let mut queue = sh.frames.lock().unwrap();
+        // 只有 MP4 的 BGRA 缓冲区要求从下往上排列。
+        if let Some(buffer) = &mut queue.readback {
+            if let Some(ts) = buffer.read_ready(&mut pixels, mp4)? {
+                drop(queue);
+                if last_ts.is_none_or(|last| ts > last) {
+                    sh.encode_frame(&pixels, ts)?;
+                    if mp4 {
+                        std::mem::swap(&mut pixels, &mut last_pixels);
+                    }
+                    last_ts = Some(ts);
+                }
+                continue;
+            }
+        }
+
+        let pending = queue.readback.as_ref().is_some_and(Readback::has_pending);
+        if let Some(end) = queue.end {
+            if !pending {
+                drop(queue);
+                if mp4 && last_ts.is_some_and(|ts| end - ts >= sh.frame_interval) {
+                    sh.encode_frame(&last_pixels, end)?;
+                }
+                return Ok(());
+            }
+            if draining_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                return Err(anyhow!("等待显存中的最后几帧超时"));
+            }
+        }
+
+        // 静止画面没有新帧时，MP4 沿用上一帧，GIF 通过帧延时保持画面。
+        if mp4 && !pending && !sh.paused.load(Ordering::Relaxed) && !sh.stop.load(Ordering::Relaxed) {
+            let ts = sh.clock.lock().unwrap().ticks();
+            if last_ts.is_some_and(|last| ts - last > TICKS / 2) {
+                drop(queue);
+                sh.encode_frame(&last_pixels, ts)?;
+                last_ts = Some(ts);
+                continue;
+            }
+        }
+        let delay = if pending { Duration::from_millis(2) } else { Duration::from_millis(100) };
+        drop(sh.frame_ready.wait_timeout(queue, delay).unwrap());
     }
 }
 
@@ -333,8 +381,8 @@ impl Pipeline {
             }),
             encoder: Mutex::new(Some(encoder)),
             format: cfg.format,
-            last_frame: Mutex::new(None),
-            last_ts: Mutex::new(0),
+            frames: Mutex::new(FrameQueue::default()),
+            frame_ready: Condvar::new(),
             frame_interval: TICKS / cfg.fps as i64,
             region: cfg.region,
             error: Mutex::new(None),
@@ -366,26 +414,12 @@ impl Pipeline {
                 .map_err(|e| anyhow!("无法开始录制：{e}"))?,
         };
 
-        let mut threads = Vec::new();
-        // 视频在静止时定时重复上一帧。GIF 用帧延时保持静止画面。
-        if cfg.format == RecordFormat::Mp4 {
-            let sh = shared.clone();
-            threads.push(std::thread::spawn(move || {
-                while !sh.stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if sh.paused.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let ts = sh.clock.lock().unwrap().ticks();
-                    if ts - *sh.last_ts.lock().unwrap() > TICKS / 2 {
-                        let last = sh.last_frame.lock().unwrap().clone();
-                        if let Some(f) = last {
-                            sh.send_frame(&f, ts);
-                        }
-                    }
-                }
-            }));
-        }
+        let sh = shared.clone();
+        let mut threads = vec![std::thread::spawn(move || {
+            if let Err(e) = write_frames(&sh) {
+                sh.fail(format!("{e:#}"));
+            }
+        })];
         let sys_buf = cfg.has_sys.then(|| Arc::new(Mutex::new(VecDeque::new())));
         let mic_buf = cfg.has_mic.then(|| Arc::new(Mutex::new(VecDeque::new())));
         if let Some(b) = &sys_buf {
@@ -407,10 +441,14 @@ impl Pipeline {
     /// 停止采集并写完文件
     fn finish(mut self, path: &std::path::Path, cancel: bool) -> anyhow::Result<()> {
         self.shared.stop.store(true, Ordering::Relaxed);
-        let end_cs = centiseconds(self.shared.clock.lock().unwrap().ticks());
+        let end = self.shared.clock.lock().unwrap().ticks();
         if let Some(c) = self.control.take() {
-            let _ = c.stop();
+            if let Err(e) = c.stop() {
+                self.shared.fail(format!("停止采集失败：{e}"));
+            }
         }
+        self.shared.frames.lock().unwrap().end = Some(end);
+        self.shared.frame_ready.notify_one();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -427,9 +465,14 @@ impl Pipeline {
                 if let Some(error) = self.shared.error.lock().unwrap().take() {
                     return Err(anyhow!(error));
                 }
-                enc.finish(path, end_cs).context("GIF 保存失败")?;
+                enc.finish(path, centiseconds(end)).context("GIF 保存失败")?;
             }
             _ => {}
+        }
+        if !cancel {
+            if let Some(error) = self.shared.error.lock().unwrap().take() {
+                return Err(anyhow!(error));
+            }
         }
         Ok(())
     }
@@ -440,6 +483,14 @@ pub struct RecordHandle {
     path: PathBuf,
     has_sys: bool,
     has_mic: bool,
+    area: RecordingArea,
+}
+
+#[derive(Clone, Copy)]
+struct RecordingArea {
+    monitor: Rect,
+    selection: Rect,
+    scale: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -508,10 +559,14 @@ pub fn start(
     let dir = PathBuf::from(&s.save_dir);
     std::fs::create_dir_all(&dir).with_context(|| format!("无法创建保存目录 {}", dir.display()))?;
     let now = chrono::Local::now();
-    let path = match format {
-        RecordFormat::Mp4 => dir.join(format!("Recording_{}.mp4", now.format("%Y%m%d_%H%M%S"))),
-        RecordFormat::Gif => dir.join(format!("Recording_{}.gif", now.format("%Y%m%d_%H%M%S_%3f"))),
-    };
+    let ext = if is_video { "mp4" } else { "gif" };
+    let stem = format!("Recording_{}", now.format("%Y%m%d_%H%M%S_%3f"));
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 2;
+    while path.try_exists()? {
+        path = dir.join(format!("{stem}_{suffix}.{ext}"));
+        suffix += 1;
+    }
     let cfg = PipelineConfig {
         center: (x + w as i32 / 2, y + h as i32 / 2),
         region: (rx, ry, rw, rh),
@@ -524,37 +579,28 @@ pub fn start(
         path: path.clone(),
     };
 
-    let start_pipeline = || {
-        if !background {
-            let monitor = Rect {
-                x: mx,
-                y: my,
-                w: mw as i32,
-                h: mh as i32,
-            };
-            let selection = Rect {
-                x: mx + rx as i32,
-                y: my + ry as i32,
-                w: rw as i32,
-                h: rh as i32,
-            };
-            show_controls(app, monitor, selection, mon.scale_factor()? as f64)?;
-        }
-        Pipeline::start(&cfg)
+    let area = RecordingArea {
+        monitor: Rect { x: mx, y: my, w: mw as i32, h: mh as i32 },
+        selection: Rect { x: mx + rx as i32, y: my + ry as i32, w: rw as i32, h: rh as i32 },
+        scale: mon.scale_factor()? as f64,
     };
-    let pipeline = start_pipeline().inspect_err(|_| close_controls(app))?;
+    if !background {
+        show_controls(app, area).inspect_err(|_| close_controls(app))?;
+    }
+    let pipeline = Pipeline::start(&cfg).inspect_err(|_| close_controls(app))?;
     *st.record.lock().unwrap() = Some(RecordHandle {
         pipeline,
         path,
         has_sys: cfg.has_sys,
         has_mic: cfg.has_mic,
+        area,
     });
     crate::tray::refresh(app);
     Ok(())
 }
 
-/// 边框和控制条先创建好并排除出录制画面，再开始采集
-fn show_controls(app: &AppHandle, monitor: Rect, selection: Rect, scale: f64) -> anyhow::Result<()> {
+fn show_controls(app: &AppHandle, area: RecordingArea) -> anyhow::Result<()> {
+    let RecordingArea { monitor, selection, scale } = area;
     let b = (3.0 * scale).round() as i32;
     let frame = WebviewWindowBuilder::new(app, "record-frame", WebviewUrl::App("index.html#record-frame".into()))
         .title("RecordFrame")
@@ -573,19 +619,39 @@ fn show_controls(app: &AppHandle, monitor: Rect, selection: Rect, scale: f64) ->
     win32::exclude_from_capture(frame.hwnd()?.0 as isize);
     frame.show()?;
 
+    // 批注窗口由显示器采集，边框与控制条单独排除。
+    let annotation = WebviewWindowBuilder::new(app, "record-annotation", WebviewUrl::App("index.html#record-annotation".into()))
+        .title("屏幕批注")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .disable_drag_drop_handler()
+        .build()?;
+    annotation.set_position(PhysicalPosition::new(selection.x, selection.y))?;
+    annotation.set_size(PhysicalSize::new(selection.w as u32, selection.h as u32))?;
+    annotation.set_ignore_cursor_events(true)?;
+    annotation.show()?;
+
     let (cw, ch) = ((420.0 * scale) as i32, (48.0 * scale) as i32);
+    let expanded_h = (128.0 * scale) as i32;
     let gap = (8.0 * scale) as i32;
     let cx = (selection.x + selection.w / 2 - cw / 2)
         .clamp(monitor.x, monitor.x + (monitor.w - cw).max(0));
     let below = selection.y + selection.h + gap;
-    let above = selection.y - gap - ch;
-    let cy = if below + ch <= monitor.y + monitor.h {
+    let above = selection.y - gap - expanded_h;
+    let cy = if below + expanded_h <= monitor.y + monitor.h {
         below
     } else if above >= monitor.y {
         above
     } else {
-        selection.y + selection.h - ch - gap * 3
-    };
+        selection.y + selection.h - expanded_h - gap
+    }
+    .clamp(monitor.y, monitor.y + (monitor.h - expanded_h).max(0));
     let ctrl = WebviewWindowBuilder::new(app, "record-ctrl", WebviewUrl::App("index.html#record-ctrl".into()))
         .title("录屏")
         .decorations(false)
@@ -594,6 +660,7 @@ fn show_controls(app: &AppHandle, monitor: Rect, selection: Rect, scale: f64) ->
         .resizable(false)
         .focused(false)
         .visible(false)
+        .owner(&annotation)?
         .build()?;
     ctrl.set_position(PhysicalPosition::new(cx, cy))?;
     ctrl.set_size(PhysicalSize::new(cw as u32, ch as u32))?;
@@ -603,12 +670,64 @@ fn show_controls(app: &AppHandle, monitor: Rect, selection: Rect, scale: f64) ->
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) enum AnnotationHotkey {
+    #[default]
+    Loading,
+    PendingToggle,
+    Ready,
+}
+
+impl AnnotationHotkey {
+    /// 偶数次按键抵消，奇数次等批注层装好监听再切换。
+    fn request_toggle(&mut self) -> bool {
+        *self = match self {
+            Self::Loading => Self::PendingToggle,
+            Self::PendingToggle => Self::Loading,
+            Self::Ready => return true,
+        };
+        false
+    }
+
+    pub(crate) fn mark_ready(&mut self) -> bool {
+        matches!(std::mem::replace(self, Self::Ready), Self::PendingToggle)
+    }
+}
+
+/// 从托盘聚焦控制条，或用全局快捷键切换批注。
+pub fn open_controls(app: &AppHandle, toggle_annotation: bool) -> anyhow::Result<()> {
+    let st = app.state::<AppState>();
+    let Ok(_transition) = st.record_transition.try_lock() else {
+        return Ok(());
+    };
+    let area = st.record.lock().unwrap().as_ref().map(|h| h.area);
+    if let Some(area) = area {
+        if app.get_webview_window("record-ctrl").is_none() || app.get_webview_window("record-annotation").is_none() {
+            close_controls(app);
+            show_controls(app, area).inspect_err(|_| close_controls(app))?;
+        }
+        if toggle_annotation {
+            if st.record_annotation_hotkey.lock().unwrap().request_toggle() {
+                app.emit_to(
+                    EventTarget::webview_window("record-annotation"),
+                    "record-annotation-action",
+                    serde_json::json!({ "kind": "toggle" }),
+                )?;
+            }
+        } else if let Some(ctrl) = app.get_webview_window("record-ctrl") {
+            ctrl.set_focus()?;
+        }
+    }
+    Ok(())
+}
+
 fn close_controls(app: &AppHandle) {
-    for label in ["record-frame", "record-ctrl"] {
+    for label in ["record-ctrl", "record-annotation", "record-frame"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.destroy();
         }
     }
+    *app.state::<AppState>().record_annotation_hotkey.lock().unwrap() = AnnotationHotkey::default();
 }
 
 pub fn status(app: &AppHandle) -> RecordStatus {
@@ -711,6 +830,20 @@ pub fn finish(app: &AppHandle, cancel: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivers_shortcut_once_when_annotation_listener_becomes_ready() {
+        let mut hotkey = AnnotationHotkey::default();
+        assert!(!hotkey.request_toggle());
+        assert!(hotkey.mark_ready());
+        assert!(!hotkey.mark_ready());
+        assert!(hotkey.request_toggle());
+
+        let mut hotkey = AnnotationHotkey::default();
+        assert!(!hotkey.request_toggle());
+        assert!(!hotkey.request_toggle());
+        assert!(!hotkey.mark_ready());
+    }
 
     /// 在交互式桌面验证 Windows Graphics Capture 的 GIF 输出及暂停计时。
     #[test]

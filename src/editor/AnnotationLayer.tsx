@@ -4,18 +4,19 @@ import { effectCanvas } from "./effects";
 import { Arrow, Circle, Ellipse, Group, Layer, Line, Rect, Shape as KShape, Text } from "./konva";
 import { useEditor } from "./store";
 import type { Rect as R, Shape } from "./types";
-import { FONT_FAMILY } from "./types";
+import { arrowHeadSize, FONT_FAMILY, HIGHLIGHTER_OPACITY } from "./types";
 
 interface Props {
   bg: HTMLCanvasElement | null;
   dpr: number;
   /** 批注只在该区域内可见 */
   clip: R | null;
+  showSelection?: boolean;
 }
 
 const SELECT_SHADOW = { shadowColor: "#1677FF", shadowBlur: 8, shadowOpacity: 1 };
 
-export const AnnotationLayer = forwardRef<Konva.Layer, Props>(function AnnotationLayer({ bg, dpr, clip }, ref) {
+export const AnnotationLayer = forwardRef<Konva.Layer, Props>(function AnnotationLayer({ bg, dpr, clip, showSelection = true }, ref) {
   const shapes = useEditor((s) => s.shapes);
   const draft = useEditor((s) => s.draft);
   const selectedId = useEditor((s) => s.selectedId);
@@ -31,14 +32,16 @@ export const AnnotationLayer = forwardRef<Konva.Layer, Props>(function Annotatio
     >
       {all.map((s) =>
         s.id === editingId ? null : (
-          <ShapeNode key={s.id} s={s} bg={bg} dpr={dpr} selected={s.id === selectedId} />
+          <ShapeNode key={s.id} s={s} bg={bg} dpr={dpr} selected={s.id === selectedId} showSelection={showSelection} />
         ),
       )}
     </Layer>
   );
 });
 
-const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected }: { s: Shape; bg: HTMLCanvasElement | null; dpr: number; selected: boolean }) {
+const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected, showSelection }: {
+  s: Shape; bg: HTMLCanvasElement | null; dpr: number; selected: boolean; showSelection: boolean;
+}) {
   const update = useEditor((st) => st.update);
   const common = {
     id: s.id,
@@ -48,7 +51,7 @@ const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected }: { s: Shape; 
     draggable: selected,
     hitStrokeWidth: Math.max(s.size, 12),
     onDragEnd: (e: Konva.KonvaEventObject<DragEvent>) => update(s.id, { x: e.target.x(), y: e.target.y() }),
-    ...(selected ? SELECT_SHADOW : {}),
+    ...(selected && showSelection ? SELECT_SHADOW : {}),
   };
   switch (s.type) {
     case "rect":
@@ -67,7 +70,7 @@ const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected }: { s: Shape; 
         />
       );
     case "arrow": {
-      const head = s.size * 3 + 6;
+      const head = arrowHeadSize(s.size);
       return (
         <Arrow
           {...common}
@@ -95,7 +98,7 @@ const ShapeNode = memo(function ShapeNode({ s, bg, dpr, selected }: { s: Shape; 
           points={s.points ?? []}
           stroke={s.color}
           strokeWidth={s.size}
-          opacity={0.4}
+          opacity={HIGHLIGHTER_OPACITY}
           lineCap="round"
           lineJoin="round"
         />

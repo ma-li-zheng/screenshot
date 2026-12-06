@@ -87,13 +87,17 @@ pub async fn output_image(app: AppHandle, window: WebviewWindow, request: Reques
 // ---------------- 长截图 ----------------
 
 #[tauri::command]
-pub fn scroll_start(app: AppHandle, x: i32, y: i32, w: u32, h: u32) -> CmdResult<()> {
+pub fn scroll_start(app: AppHandle, x: i32, y: i32, w: u32, h: u32, session: u64) -> CmdResult<()> {
     let app2 = app.clone();
     // 创建窗口要在后台线程进行
     std::thread::spawn(move || {
-        if let Err(e) = scroll::start(&app2, x, y, w, h) {
-            eprintln!("scroll start failed: {e:?}");
-            scroll::stop(&app2, true);
+        if let Err(e) = scroll::start(&app2, x, y, w, h, session) {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            app2.dialog()
+                .message(format!("{e:#}"))
+                .title("无法开始长截图")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
         }
     });
     Ok(())
@@ -308,6 +312,12 @@ pub fn record_status(app: AppHandle) -> crate::record::RecordStatus {
 }
 
 #[tauri::command]
+pub fn record_annotation_ready(window: WebviewWindow) -> bool {
+    window.label() == "record-annotation"
+        && window.state::<AppState>().record_annotation_hotkey.lock().unwrap().mark_ready()
+}
+
+#[tauri::command]
 pub fn record_pause(app: AppHandle, paused: bool) {
     crate::record::set_paused(&app, paused);
 }
@@ -344,20 +354,27 @@ pub struct FileInfo {
 }
 
 #[tauri::command]
-pub fn file_info(app: AppHandle, id: String) -> CmdResult<FileInfo> {
+pub async fn file_info(app: AppHandle, id: String) -> CmdResult<FileInfo> {
     let p = file_path(&app, &id)?;
-    Ok(FileInfo {
-        size: std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
-        name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        path: p.to_string_lossy().into_owned(),
-        id,
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(FileInfo {
+            size: std::fs::metadata(&p).map_err(|e| format!("无法读取录制文件：{e}"))?.len(),
+            name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: p.to_string_lossy().into_owned(),
+            id,
+        })
     })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
-pub fn file_copy(app: AppHandle, id: String) -> CmdResult<()> {
+pub async fn file_copy(app: AppHandle, id: String) -> CmdResult<()> {
     let p = file_path(&app, &id)?;
-    clipboard::copy_file(&p).map_err(err)
+    tauri::async_runtime::spawn_blocking(move || clipboard::copy_file(&p))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -457,18 +474,29 @@ pub fn get_settings(app: AppHandle) -> SettingsPayload {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppHandle, value: Settings) -> CmdResult<Vec<String>> {
+pub fn save_settings(app: AppHandle, mut value: Settings) -> CmdResult<Vec<String>> {
     let st = app.state::<AppState>();
-    {
+    let hotkeys_changed = {
         let mut cur = st.settings.lock().unwrap();
+        let changed = cur.hotkey_capture != value.hotkey_capture || cur.hotkey_pin != value.hotkey_pin
+            || cur.hotkey_record != value.hotkey_record
+            || cur.hotkey_record_annotation != value.hotkey_record_annotation;
+        if changed {
+            shortcut::validate(&value)?;
+        }
         // 用量由后端维护，不接受前端覆盖
-        let usage = cur.usage.clone();
+        value.usage = cur.usage.clone();
+        settings::save(&app, &value).map_err(err)?;
         *cur = value;
-        cur.usage = usage;
-        settings::save(&app, &cur).map_err(err)?;
-    }
-    let mut errors = shortcut::apply(&app);
-    tray::refresh(&app);
+        changed
+    };
+    let mut errors = if hotkeys_changed {
+        let errors = shortcut::apply(&app);
+        tray::refresh(&app);
+        errors
+    } else {
+        Vec::new()
+    };
     let autostart = st.settings.lock().unwrap().autostart;
     let al = app.autolaunch();
     let r = if autostart { al.enable() } else { al.disable() };

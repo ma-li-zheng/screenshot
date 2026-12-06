@@ -268,7 +268,7 @@ export function CaptureView() {
       const sx = m.x + Math.round(sel.x * dpr);
       const sy = m.y + Math.round(sel.y * dpr);
       if (a === "long") {
-        await invoke("scroll_start", { x: sx, y: sy, w: Math.round(sel.w * dpr), h: Math.round(sel.h * dpr) });
+        await invoke("scroll_start", { x: sx, y: sy, w: Math.round(sel.w * dpr), h: Math.round(sel.h * dpr), session: info.session });
         return;
       }
       if (a === "record" || a === "gif") {

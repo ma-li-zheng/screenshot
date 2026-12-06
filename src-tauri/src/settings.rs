@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ pub struct Settings {
     pub hotkey_capture: String,
     pub hotkey_pin: String,
     pub hotkey_record: String,
+    pub hotkey_record_annotation: String,
     pub save_dir: String,
     /// png | jpg
     pub image_format: String,
@@ -54,6 +56,7 @@ impl Default for Settings {
             hotkey_capture: "Alt+Shift+A".into(),
             hotkey_pin: "Alt+Shift+P".into(),
             hotkey_record: "Alt+Shift+R".into(),
+            hotkey_record_annotation: "Alt+Shift+B".into(),
             save_dir: save_dir.to_string_lossy().into_owned(),
             image_format: "png".into(),
             file_name_prefix: "Screenshot".into(),
@@ -97,10 +100,12 @@ pub fn load(app: &AppHandle) -> Settings {
 
 pub fn save(app: &AppHandle, s: &Settings) -> anyhow::Result<()> {
     let p = path(app);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(p, serde_json::to_string_pretty(s)?)?;
+    let dir = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut pending, s)?;
+    pending.flush()?;
+    pending.persist(p)?;
     Ok(())
 }
 

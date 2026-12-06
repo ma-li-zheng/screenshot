@@ -13,11 +13,33 @@ interface FileInfo {
 
 const sizeText = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-function encodeGif(worker: Worker, request: GifRequest): Promise<Uint8Array | null> {
+function encodeGif(worker: Worker, request: GifRequest, signal: AbortSignal): Promise<Uint8Array | null> {
   return new Promise((resolve, reject) => {
-    worker.onmessage = ({ data }) => resolve(data);
-    worker.onerror = (e) => reject(new Error(e.message || "GIF 编码失败"));
+    signal.throwIfAborted();
+    const abort = () => reject(signal.reason);
+    const cleanup = () => signal.removeEventListener("abort", abort);
+    signal.addEventListener("abort", abort, { once: true });
+    worker.onmessage = ({ data }) => { cleanup(); resolve(data); };
+    worker.onerror = (e) => { cleanup(); reject(new Error(e.message || "GIF 编码失败")); };
     worker.postMessage(request, "pixels" in request ? [request.pixels.buffer] : []);
+  });
+}
+
+function waitForVideo(v: HTMLVideoElement, event: "loadeddata" | "seeked", signal: AbortSignal, start: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const cleanup = () => {
+      v.removeEventListener(event, done);
+      v.removeEventListener("error", fail);
+      signal.removeEventListener("abort", abort);
+    };
+    const abort = () => { cleanup(); reject(signal.reason); };
+    const done = () => { cleanup(); resolve(); };
+    const fail = () => { cleanup(); reject(new Error("视频读取失败")); };
+    signal.addEventListener("abort", abort, { once: true });
+    v.addEventListener(event, done, { once: true });
+    v.addEventListener("error", fail, { once: true });
+    start();
   });
 }
 
@@ -27,15 +49,17 @@ export function VideoView({ id }: { id: string }) {
   const [gif, setGif] = useState<FileInfo | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
   const [gifWidth, setGifWidth] = useState(640);
+  const [duration, setDuration] = useState(0);
+  const [savingGif, setSavingGif] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const encoding = useRef(false);
-  const cancelRef = useRef(false);
+  const encoding = useRef<AbortController | null>(null);
 
   useEffect(() => {
     invoke<FileInfo>("file_info", { id })
       .then(setInfo)
       .catch((e) => setMsg({ ok: false, text: errorText(e) }));
+    return () => encoding.current?.abort();
   }, [id]);
 
   const say = (text: string, ok = true) => {
@@ -55,8 +79,9 @@ export function VideoView({ id }: { id: string }) {
   const makeGif = async () => {
     const src = videoRef.current;
     if (!src || !info || encoding.current) return;
-    encoding.current = true;
-    cancelRef.current = false;
+    const request = new AbortController();
+    encoding.current = request;
+    const { signal } = request;
     setGif(null);
     setProgress(0);
     const v = document.createElement("video");
@@ -65,14 +90,15 @@ export function VideoView({ id }: { id: string }) {
       v.crossOrigin = "anonymous";
       v.muted = true;
       v.preload = "auto";
-      await new Promise<void>((res, rej) => {
-        v.onloadeddata = () => res();
-        v.onerror = () => rej(new Error("视频加载失败"));
+      await waitForVideo(v, "loadeddata", signal, () => {
         v.src = shotUrl(`file/${id}`);
       });
       const fps = 10;
-      const w = Math.min(gifWidth, v.videoWidth) & ~1;
-      const h = Math.round((v.videoHeight * w) / v.videoWidth) & ~1;
+      if (!Number.isFinite(v.duration) || v.duration <= 0 || !v.videoWidth || !v.videoHeight) {
+        throw new Error("视频没有可转换的画面");
+      }
+      const w = Math.min(gifWidth, v.videoWidth);
+      const h = Math.max(1, Math.round((v.videoHeight * w) / v.videoWidth));
       const canvas = document.createElement("canvas");
       canvas.width = w;
       canvas.height = h;
@@ -80,33 +106,30 @@ export function VideoView({ id }: { id: string }) {
       worker = new Worker(new URL("./gifWorker.ts", import.meta.url), { type: "module" });
       const total = Math.max(1, Math.floor(v.duration * fps));
       for (let i = 0; i < total; i++) {
-        if (cancelRef.current) throw new Error("已取消");
+        signal.throwIfAborted();
         const time = Math.max(0, Math.min(v.duration - 0.001, i / fps));
         if (v.currentTime !== time || v.seeking) {
-          await new Promise<void>((res, rej) => {
-            v.onseeked = () => res();
-            v.onerror = () => rej(new Error("视频读取失败"));
-            v.currentTime = time;
-          });
+          await waitForVideo(v, "seeked", signal, () => { v.currentTime = time; });
         }
         ctx.drawImage(v, 0, 0, w, h);
         const { data } = ctx.getImageData(0, 0, w, h);
-        await encodeGif(worker, { pixels: data, width: w, height: h, delay: 1000 / fps });
+        await encodeGif(worker, { pixels: data, width: w, height: h, delay: 1000 / fps }, signal);
         setProgress((i + 1) / total);
       }
-      if (cancelRef.current) throw new Error("已取消");
-      const bytes = await encodeGif(worker, { finish: true });
+      const bytes = await encodeGif(worker, { finish: true }, signal);
       if (!bytes) throw new Error("GIF 编码失败");
-      if (cancelRef.current) throw new Error("已取消");
+      signal.throwIfAborted();
+      setSavingGif(true);
       const gifId = await invoke<string>("gif_save", bytes, { headers: { "x-source": id } });
       setGif(await invoke<FileInfo>("file_info", { id: gifId }));
     } catch (e) {
-      say(errorText(e), false);
+      if (!signal.aborted) say(errorText(e), false);
     } finally {
       worker?.terminate();
       v.removeAttribute("src");
       v.load();
-      encoding.current = false;
+      if (encoding.current === request) encoding.current = null;
+      setSavingGif(false);
       setProgress(null);
     }
   };
@@ -114,14 +137,20 @@ export function VideoView({ id }: { id: string }) {
   if (!info) return <div className="video-root">{msg && <div className="video-msg bad">{msg.text}</div>}</div>;
   const isGif = info.name.toLowerCase().endsWith(".gif");
   const previewUrl = shotUrl(`file/${id}`);
-  const duration = videoRef.current?.duration ?? 0;
   return (
     <div className="video-root">
       <div className="video-player">
         {isGif ? (
           <img src={previewUrl} alt="录制的 GIF 动图" onError={() => say("GIF 预览加载失败", false)} />
         ) : (
-          <video ref={videoRef} src={previewUrl} crossOrigin="anonymous" controls autoPlay muted />
+          <video
+            ref={videoRef}
+            src={previewUrl}
+            crossOrigin="anonymous"
+            controls autoPlay muted
+            onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+            onError={() => say("视频预览加载失败", false)}
+          />
         )}
       </div>
       <div className="video-bar">
@@ -159,7 +188,7 @@ export function VideoView({ id }: { id: string }) {
                 <div style={{ width: `${Math.round(progress * 100)}%` }} />
               </div>
               <span className="muted">{Math.round(progress * 100)}%</span>
-              <button onClick={() => (cancelRef.current = true)}>取消</button>
+              <button disabled={savingGif} onClick={() => encoding.current?.abort()}>{savingGif ? "正在保存…" : "取消"}</button>
             </>
           ) : (
             <button className="primary" onClick={makeGif}>

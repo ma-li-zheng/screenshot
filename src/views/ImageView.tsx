@@ -18,6 +18,7 @@ const MemoAnno = memo(AnnotationLayer);
 /** 长截图结果：可批注，支持复制/保存/钉图/OCR/翻译 */
 export function ImageView() {
   const bgRef = useRef<HTMLCanvasElement>(null);
+  const sourcePng = useRef<Blob | null>(null);
   const layerRef = useRef<Konva.Layer>(null);
   const [info, setInfo] = useState<ImageWin | null>(null);
   const [ready, setReady] = useState(false);
@@ -33,13 +34,15 @@ export function ImageView() {
       setInfo(v);
       const response = await fetch(shotUrl(v.key), { signal: request.signal });
       if (!response.ok) throw new Error("无法读取图片");
-      const bmp = await createImageBitmap(await response.blob());
+      const png = await response.blob();
+      const bmp = await createImageBitmap(png);
       try {
         const c = bgRef.current;
         if (!c || request.signal.aborted) return;
         c.width = bmp.width;
         c.height = bmp.height;
         c.getContext("2d")!.drawImage(bmp, 0, 0);
+        sourcePng.current = png;
         setReady(true);
       } finally {
         bmp.close();
@@ -47,7 +50,10 @@ export function ImageView() {
     }).catch((e) => {
       if (!request.signal.aborted) setToast(errorText(e));
     });
-    return () => request.abort();
+    return () => {
+      request.abort();
+      sourcePng.current = null;
+    };
   }, []);
 
   const region: Rect | null = info ? { x: 0, y: 0, w: info.width / dpr, h: info.height / dpr } : null;
@@ -66,7 +72,10 @@ export function ImageView() {
     exporting.current = true;
     const action: OutputAction = a === "done" ? "copy" : (a as OutputAction);
     try {
-      const png = await exportPng(bgRef.current, layerRef.current, region, dpr);
+      const original = sourcePng.current;
+      const png = original && !st.shapes.length && !st.textEdit
+        ? new Uint8Array(await original.arrayBuffer())
+        : await exportPng(bgRef.current, layerRef.current, region, dpr);
       const pos = await win.outerPosition();
       const ok = await outputImage(png, action, pos.x + 40, pos.y + 40);
       if (!ok) return;

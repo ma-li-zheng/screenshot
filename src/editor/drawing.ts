@@ -1,6 +1,6 @@
 import type Konva from "konva";
 import { useEditor } from "./store";
-import type { Rect } from "./types";
+import type { Rect, Shape, Tool } from "./types";
 import { clamp, newId } from "./types";
 
 /** 点击目标若是已有批注，返回它的 id */
@@ -17,7 +17,10 @@ export function annoIdOf(target: Konva.Node | null): string | null {
  * 批注绘制：返回是否消费了本次按下。
  * region 为可绘制区域（舞台坐标）。
  */
-export function beginDraw(x: number, y: number, target: Konva.Node | null, region: Rect): boolean {
+export function beginDraw(
+  x: number, y: number, target: Konva.Node | null, region: Rect,
+  startDraft: (draft: Shape) => void = useEditor.getState().setDraft,
+): boolean {
   const st = useEditor.getState();
   if (st.textEdit) {
     commitText();
@@ -45,9 +48,9 @@ export function beginDraw(x: number, y: number, target: Konva.Node | null, regio
     return true;
   }
   const base = { id: newId(), type: tool, color, size, x: 0, y: 0 };
-  if (tool === "rect" || tool === "ellipse") st.setDraft({ ...base, x, y, w: 0, h: 0, points: [x, y] });
-  else if (tool === "arrow" || tool === "line") st.setDraft({ ...base, points: [x, y, x, y] });
-  else st.setDraft({ ...base, points: [x, y] });
+  if (tool === "rect" || tool === "ellipse") startDraft({ ...base, x, y, w: 0, h: 0, points: [x, y] });
+  else if (tool === "arrow" || tool === "line") startDraft({ ...base, points: [x, y, x, y] });
+  else startDraft({ ...base, points: [x, y] });
   return true;
 }
 
@@ -57,6 +60,17 @@ export function moveDraw(x: number, y: number, region: Rect, shift: boolean) {
   if (!d) return;
   x = clamp(x, region.x, region.x + region.w);
   y = clamp(y, region.y, region.y + region.h);
+  const resized = resizeDraft(d, x, y, shift);
+  if (resized) {
+    st.setDraft(resized);
+  } else {
+    const pts = d.points ?? [];
+    if (Math.hypot(x - pts[pts.length - 2], y - pts[pts.length - 1]) < 1.5) return;
+    st.setDraft({ ...d, points: [...pts, x, y] });
+  }
+}
+
+export function resizeDraft(d: Shape, x: number, y: number, shift: boolean): Shape | undefined {
   const pts = d.points ?? [];
   if (d.type === "rect" || d.type === "ellipse") {
     const [ox, oy] = pts;
@@ -67,8 +81,9 @@ export function moveDraw(x: number, y: number, region: Rect, shift: boolean) {
       w = Math.sign(w || 1) * m;
       h = Math.sign(h || 1) * m;
     }
-    st.setDraft({ ...d, x: Math.min(ox, ox + w), y: Math.min(oy, oy + h), w: Math.abs(w), h: Math.abs(h) });
-  } else if (d.type === "arrow" || d.type === "line") {
+    return { ...d, x: Math.min(ox, ox + w), y: Math.min(oy, oy + h), w: Math.abs(w), h: Math.abs(h) };
+  }
+  if (d.type === "arrow" || d.type === "line") {
     if (shift) {
       // 按住 Shift 约束到 45° 的倍数
       const dx = x - pts[0];
@@ -78,12 +93,7 @@ export function moveDraw(x: number, y: number, region: Rect, shift: boolean) {
       x = pts[0] + Math.cos(ang) * len;
       y = pts[1] + Math.sin(ang) * len;
     }
-    st.setDraft({ ...d, points: [pts[0], pts[1], x, y] });
-  } else {
-    const lx = pts[pts.length - 2];
-    const ly = pts[pts.length - 1];
-    if (Math.hypot(x - lx, y - ly) < 1.5) return;
-    st.setDraft({ ...d, points: [...pts, x, y] });
+    return { ...d, points: [pts[0], pts[1], x, y] };
   }
 }
 
@@ -92,6 +102,11 @@ export function endDraw() {
   const d = st.draft;
   if (!d) return;
   st.setDraft(null);
+  commitDraft(d);
+}
+
+export function commitDraft(d: Shape) {
+  const st = useEditor.getState();
   const pts = d.points ?? [];
   let ok = true;
   if (d.type === "rect" || d.type === "ellipse") ok = (d.w ?? 0) > 3 && (d.h ?? 0) > 3;
@@ -115,8 +130,31 @@ export function commitText() {
   }
 }
 
+export const TOOL_SHORTCUTS: Record<Tool, string> = {
+  rect: "R",
+  ellipse: "E",
+  arrow: "A",
+  line: "L",
+  pen: "P",
+  highlighter: "H",
+  text: "T",
+  mosaic: "M",
+  blur: "U",
+  number: "N",
+};
+
+export function plainEditorKey(e: KeyboardEvent): string | null {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.repeat) return null;
+  if (e.target instanceof HTMLElement && e.target.closest("input, textarea, [contenteditable]")) return null;
+  return e.key.toUpperCase();
+}
+
+export function toolForKey(key: string | null): Tool | undefined {
+  return (Object.keys(TOOL_SHORTCUTS) as Tool[]).find((tool) => TOOL_SHORTCUTS[tool] === key);
+}
+
 /** 编辑器通用快捷键；返回 true 表示已处理 */
-export function editorKey(e: KeyboardEvent): boolean {
+export function editorKey(e: KeyboardEvent, tools = true): boolean {
   const st = useEditor.getState();
   if (st.textEdit) return false;
   const ctrl = e.ctrlKey || e.metaKey;
@@ -131,6 +169,16 @@ export function editorKey(e: KeyboardEvent): boolean {
   }
   if ((e.key === "Delete" || e.key === "Backspace") && st.selectedId) {
     st.remove(st.selectedId);
+    return true;
+  }
+  const key = tools ? plainEditorKey(e) : null;
+  if (key === "B") {
+    st.setTool(st.tool ? null : "pen");
+    return true;
+  }
+  const tool = toolForKey(key);
+  if (tool) {
+    st.setTool(tool);
     return true;
   }
   return false;
